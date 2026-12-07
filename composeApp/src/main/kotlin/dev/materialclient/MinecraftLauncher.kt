@@ -468,7 +468,7 @@ object MinecraftLauncher {
                 "user_properties" to "{}",
                 "natives_directory" to nativesDir.absolutePath,
                 "launcher_name" to "MaterialClient",
-                "launcher_version" to "0.1.0",
+                "launcher_version" to AppInfo.VERSION,
                 "classpath" to classpath,
                 "classpath_separator" to File.pathSeparator,
                 "library_directory" to librariesDir.absolutePath

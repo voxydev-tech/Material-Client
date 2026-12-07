@@ -70,8 +70,10 @@ Minecraft-лаунчер для Windows 10/11 в стиле Material 3. Напи
 .\gradlew.bat :composeApp:compileKotlin    # проверка, что всё собирается
 ```
 
-Установщики и портативная версия собираются через `build_installer.bat` (нужен [WiX Toolset 3](https://github.com/wixtoolset/wix3/releases))
-или без локальной сборки: вкладка Actions → `Build Windows installer`.
+Или просто двойной клик по `run.bat`: он проверяет, что всё собирается, и запускает лаунчер (при ошибке сохраняет `compile-log.txt`).
+
+Установщики и портативная версия собираются на серверах GitHub, локально ничего ставить не нужно:
+вкладка Actions → `Build Windows installer` (или автоматически при новой метке `v*`).
 
 **Выпуск версии**
 1. Подними версию в трёх местах: `AppInfo.VERSION` (`Updater.kt`), `version` и `packageVersion` (`composeApp/build.gradle.kts`).

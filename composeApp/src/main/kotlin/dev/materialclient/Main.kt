@@ -4,9 +4,36 @@ import kotlin.coroutines.coroutineContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.hoverable
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.zIndex
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,13 +52,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.platform.Font as ComposePlatformFont
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -102,6 +134,23 @@ private fun LoaderLogo(domain: String, label: String, fallbackColor: Color, size
     }
 }
 
+/** Палитра акцента: название (оно же ключ перевода) и цвет. */
+private val AccentPalette: List<Pair<String, Color>> = listOf(
+    "Бирюзовый" to Color(0xFF72E5D1),
+    "Голубой" to Color(0xFF80DEEA),
+    "Синий" to Color(0xFF82B1FF),
+    "Фиолетовый" to Color(0xFFB9A2FF),
+    "Сиреневый" to Color(0xFFE1A6F2),
+    "Розовый" to Color(0xFFFF9ECF),
+    "Красный" to Color(0xFFFF8A80),
+    "Коралловый" to Color(0xFFFF8F6B),
+    "Оранжевый" to Color(0xFFFFB86B),
+    "Жёлтый" to Color(0xFFFFE082),
+    "Лаймовый" to Color(0xFFC5E884),
+    "Зелёный" to Color(0xFF7EE2A0),
+    "Белый" to Color(0xFFE6E9EE)
+)
+
 private val AppBg = Color(0xFF17191D)
 private val SurfaceA = Color(0xFF202329)
 private val SurfaceB = Color(0xFF292E35)
@@ -128,7 +177,9 @@ data class Instance(
     /** Цвет значка в виде #RRGGBB; пусто — цвет интерфейса. */
     val iconColor: String = "",
     /** Сколько секунд наиграно в этом экземпляре. */
-    val playTimeSec: Long = 0L
+    val playTimeSec: Long = 0L,
+    /** Закреплённые экземпляры всегда идут первыми в списке. */
+    val pinned: Boolean = false
 )
 
 private object ProfileStore {
@@ -158,10 +209,13 @@ private object ProfileStore {
                     name, version, loader, memory, p.getProperty("profile.$i.jvmArgs", ""), lastPlayed,
                     icon = p.getProperty("profile.$i.icon", ""),
                     iconColor = p.getProperty("profile.$i.iconColor", ""),
-                    playTimeSec = p.getProperty("profile.$i.playTime", "0").trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    playTimeSec = p.getProperty("profile.$i.playTime", "0").trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                    pinned = p.getProperty("profile.$i.pinned", "false").trim().toBoolean()
                 )
             }
         } catch (_: Exception) {
+            // Файл повреждён: сохраняем копию, чтобы следующая запись списка не затёрла его без возможности вернуть.
+            try { file.copyTo(File(file.parentFile, "profiles.properties.broken"), overwrite = true) } catch (_: Exception) { }
             listOf(Instance("Vanilla Survival", "1.21.1"))
         }
     }
@@ -182,6 +236,7 @@ private object ProfileStore {
                 p.setProperty("profile.$i.icon", instance.icon)
                 p.setProperty("profile.$i.iconColor", instance.iconColor)
                 p.setProperty("profile.$i.playTime", instance.playTimeSec.toString())
+                p.setProperty("profile.$i.pinned", instance.pinned.toString())
             }
             val tmp = File(file.parentFile, file.name + ".tmp")
             tmp.outputStream().use {
@@ -308,6 +363,38 @@ private object VersionRepository {
     }
 }
 
+
+private data class NewsItem(val title: String, val type: String, val summary: String, val url: String, val imageUrl: String?)
+
+/** Заметки об обновлениях Minecraft: Java Edition с сервера Mojang для вкладки «Главная». */
+private object MinecraftNews {
+    @Volatile var cached: List<NewsItem>? = null
+
+    suspend fun fetch(): List<NewsItem> = withContext(Dispatchers.IO) {
+        val json = Net.fetchFirst(listOf(Net.Source("https://launchercontent.mojang.com/v2/javaPatchNotes.json", false) { it }))
+        JsonParser.parseString(json).asJsonObject
+            .getAsJsonArray("entries")
+            .mapNotNull { element ->
+                val e = element.asJsonObject
+                fun str(key: String) = e.get(key)?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                val version = str("version")
+                val title = str("title").ifBlank { version }
+                if (title.isBlank()) return@mapNotNull null
+                val type = str("type")
+                val slug = version.lowercase().replace('.', '-').replace(' ', '-')
+                val url = if (type == "snapshot") "https://www.minecraft.net/article/minecraft-snapshot-$slug"
+                    else "https://www.minecraft.net/article/minecraft-java-edition-$slug"
+                val imagePath = try {
+                    e.get("image")?.takeIf { it.isJsonObject }?.asJsonObject?.get("url")?.takeIf { !it.isJsonNull }?.asString
+                } catch (_: Exception) { null }
+                val imageUrl = imagePath?.takeIf { it.isNotBlank() }?.let {
+                    if (it.startsWith("http")) it else "https://launchercontent.mojang.com" + (if (it.startsWith("/")) it else "/$it")
+                }
+                NewsItem(title, type, str("shortText").replace(Regex("\\s+"), " ").trim(), url, imageUrl)
+            }
+            .take(10)
+    }
+}
 
 internal object MinecraftInstaller {
     @Volatile private var cancelRequested = false
@@ -1021,21 +1108,71 @@ private fun ModrinthProjectIcon(url: String?, title: String) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+/** Картинка новости; пока она грузится (или формат не поддерживается), показывается цветная заглушка. */
+@Composable
+private fun NewsThumbnail(url: String?, accent: Color, accentSoft: Color) {
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, url) {
+        value = withContext(Dispatchers.IO) {
+            if (url.isNullOrBlank()) null else try {
+                val connection = URL(url).openConnection().apply {
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", "MaterialClient/1.0")
+                }
+                connection.getInputStream().use { stream -> ImageIO.read(stream)?.toComposeImageBitmap() }
+            } catch (_: Exception) { null }
+        }
+    }
+    val shown = bitmap
+    if (shown != null) {
+        Image(
+            bitmap = shown,
+            contentDescription = null,
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    } else {
+        Box(
+            Modifier.fillMaxSize().background(Brush.linearGradient(listOf(accentSoft, accent.copy(alpha = 0.35f)))),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Public, contentDescription = null, tint = accent, modifier = Modifier.size(36.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun App() {
     var profiles by remember { mutableStateOf(ProfileStore.load()) }
-    var currentPage by remember { mutableStateOf("Экземпляры") }
+    var currentPage by remember { mutableStateOf("Главная") }
     // Язык интерфейса лежит в I18n (состояние Compose): любой tr() на экране перерисовывается при его смене.
     val uiLanguage = I18n.language
     var contextMenuProfile by remember { mutableStateOf<Instance?>(null) }
     var iconTarget by remember { mutableStateOf<Instance?>(null) }
     var worldsTarget by remember { mutableStateOf<Instance?>(null) }
+    var screenshotsTarget by remember { mutableStateOf<Instance?>(null) }
     var exportTarget by remember { mutableStateOf<Instance?>(null) }
     var deleteTarget by remember { mutableStateOf<Instance?>(null) }
+    var renameTarget by remember { mutableStateOf<Instance?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var renameError by remember { mutableStateOf<String?>(null) }
+    var renameBusy by remember { mutableStateOf(false) }
     val savedTheme = remember { ThemePreferences.load() }
     var accentChoice by remember { mutableStateOf(savedTheme.getProperty("themeChoice", "Бирюзовый")) }
     var customHex by remember { mutableStateOf(savedTheme.getProperty("themeCustomHex", "#72E5D1")) }
+    var amoled by remember { mutableStateOf(savedTheme.getProperty("amoled", "false") == "true") }
+    var uiScale by remember { mutableFloatStateOf(savedTheme.getProperty("uiScale", "1.0").toFloatOrNull()?.coerceIn(0.8f, 1.6f) ?: 1.0f) }
+    var uiScalePending by remember { mutableFloatStateOf(uiScale) }
+    var scaleHintTick by remember { mutableStateOf(0) }
+    var scaleHintVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(scaleHintTick) {
+        if (scaleHintTick > 0) {
+            scaleHintVisible = true
+            kotlinx.coroutines.delay(1200)
+            scaleHintVisible = false
+        }
+    }
     var cardScale by remember { mutableFloatStateOf(savedTheme.getProperty("instanceCardScale", "1.0").toFloatOrNull()?.coerceIn(0.8f, 1.2f) ?: 1.0f) }
     var selectedFontPath by remember { mutableStateOf(savedTheme.getProperty("customFontPath", "")) }
     var fontStatus by remember { mutableStateOf("") }
@@ -1084,14 +1221,12 @@ fun App() {
             fallback
         }
     }
-    val Accent = when (accentChoice) {
-        "Фиолетовый" -> Color(0xFFB9A2FF)
-        "Синий" -> Color(0xFF82B1FF)
-        "Розовый" -> Color(0xFFFF9ECF)
-        "Оранжевый" -> Color(0xFFFFB86B)
+    val accentTarget = when (accentChoice) {
         "Свой цвет" -> parseHex(customHex, Color(0xFF72E5D1))
-        else -> Color(0xFF72E5D1)
+        else -> AccentPalette.firstOrNull { it.first == accentChoice }?.second ?: Color(0xFF72E5D1)
     }
+    // Смена акцента перетекает плавно, а не скачком.
+    val Accent by animateColorAsState(accentTarget, tween(350), label = "accent")
     val AccentDark = Accent.copy(red = (Accent.red * 0.68f).coerceIn(0f, 1f), green = (Accent.green * 0.68f).coerceIn(0f, 1f), blue = (Accent.blue * 0.68f).coerceIn(0f, 1f))
     val AccentSoft = Color(
         red = (0.10f + Accent.red * 0.10f).coerceIn(0f, 1f),
@@ -1100,23 +1235,42 @@ fun App() {
         alpha = 1f
     )
     // Фон получает лишь лёгкий оттенок выбранного акцента, не яркость самой кнопки.
-    val AppBg = Color(
-        red = (0.075f + Accent.red * 0.025f).coerceIn(0f, 1f),
-        green = (0.080f + Accent.green * 0.025f).coerceIn(0f, 1f),
-        blue = (0.095f + Accent.blue * 0.035f).coerceIn(0f, 1f),
-        alpha = 1f
+    val AppBg by animateColorAsState(
+        if (amoled) Color.Black else Color(
+            red = (0.075f + Accent.red * 0.025f).coerceIn(0f, 1f),
+            green = (0.080f + Accent.green * 0.025f).coerceIn(0f, 1f),
+            blue = (0.095f + Accent.blue * 0.035f).coerceIn(0f, 1f),
+            alpha = 1f
+        ),
+        tween(350), label = "AppBg"
     )
-    val SurfaceA = Color(
-        red = (0.115f + Accent.red * 0.025f).coerceIn(0f, 1f),
-        green = (0.125f + Accent.green * 0.025f).coerceIn(0f, 1f),
-        blue = (0.145f + Accent.blue * 0.035f).coerceIn(0f, 1f),
-        alpha = 1f
+    val SurfaceA by animateColorAsState(
+        if (amoled) Color(
+            red = (0.045f + Accent.red * 0.012f).coerceIn(0f, 1f),
+            green = (0.045f + Accent.green * 0.012f).coerceIn(0f, 1f),
+            blue = (0.045f + Accent.blue * 0.016f).coerceIn(0f, 1f),
+            alpha = 1f
+        ) else Color(
+            red = (0.115f + Accent.red * 0.025f).coerceIn(0f, 1f),
+            green = (0.125f + Accent.green * 0.025f).coerceIn(0f, 1f),
+            blue = (0.145f + Accent.blue * 0.035f).coerceIn(0f, 1f),
+            alpha = 1f
+        ),
+        tween(350), label = "SurfaceA"
     )
-    val SurfaceB = Color(
-        red = (0.155f + Accent.red * 0.025f).coerceIn(0f, 1f),
-        green = (0.165f + Accent.green * 0.025f).coerceIn(0f, 1f),
-        blue = (0.185f + Accent.blue * 0.035f).coerceIn(0f, 1f),
-        alpha = 1f
+    val SurfaceB by animateColorAsState(
+        if (amoled) Color(
+            red = (0.090f + Accent.red * 0.012f).coerceIn(0f, 1f),
+            green = (0.090f + Accent.green * 0.012f).coerceIn(0f, 1f),
+            blue = (0.090f + Accent.blue * 0.016f).coerceIn(0f, 1f),
+            alpha = 1f
+        ) else Color(
+            red = (0.155f + Accent.red * 0.025f).coerceIn(0f, 1f),
+            green = (0.165f + Accent.green * 0.025f).coerceIn(0f, 1f),
+            blue = (0.185f + Accent.blue * 0.035f).coerceIn(0f, 1f),
+            alpha = 1f
+        ),
+        tween(350), label = "SurfaceB"
     )
     val TextMain = Color(0xFFF1F3F6)
     val TextMuted = Color(0xFFADB4BE)
@@ -1306,6 +1460,50 @@ fun App() {
             }
         }
     }
+    // Иконки расширенного набора создаются при первом обращении и тормозят первое открытие меню: готовим их заранее.
+    LaunchedEffect(Unit) {
+        withContext(kotlinx.coroutines.Dispatchers.Default) {
+            runCatching {
+                listOf(
+                    Icons.Default.Folder, Icons.Default.Extension, Icons.Default.Info, Icons.Default.Edit, Icons.Default.Settings,
+                    Icons.Default.Palette, Icons.Default.Backup, Icons.Default.Upload, Icons.Default.ContentCopy, Icons.Default.Delete
+                ).size
+            }
+        }
+    }
+    // Сообщение об успешной установке показывается несколько секунд и пропадает; ошибки остаются на экране.
+    LaunchedEffect(installStatus, installing) {
+        if (!installing && installStatus.isNotBlank() && !I18n.isProblem(installStatus)) {
+            kotlinx.coroutines.delay(6000)
+            installStatus = ""
+        }
+    }
+    fun renameInstance(target: Instance) {
+        if (renameBusy) return
+        val newName = renameText.trim()
+        if (newName == target.name) { renameTarget = null; return }
+        val problem = InstanceRename.validate(newName, target, profiles)
+            ?: if (gameRunning && runningInstance == target.name) tr("Не удалось переименовать: {0}", tr("игра запущена")) else null
+        if (problem != null) { renameError = problem; return }
+        renameBusy = true
+        scope.launch {
+            try {
+                val renamed = withContext(kotlinx.coroutines.Dispatchers.IO) { InstanceRename.rename(target, newName) }
+                profiles = profiles.map { if (it.name == target.name) renamed else it }
+                if (selectedName == target.name) selectedName = renamed.name
+                if (modTargetInstance == target.name) modTargetInstance = renamed.name
+                if (logInstance == target.name) logInstance = renamed.name
+                ProfileStore.save(profiles)
+                renameTarget = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                renameError = e.message ?: tr("Не удалось переименовать: {0}", tr("ошибка"))
+            } finally {
+                renameBusy = false
+            }
+        }
+    }
     LaunchedEffect(currentPage, modTargetInstance, installedModsRefresh) {
         if (currentPage == "Установленные моды") {
             installedMods = withContext(kotlinx.coroutines.Dispatchers.IO) { InstalledMods.list(modTargetInstance) }
@@ -1341,6 +1539,8 @@ fun App() {
     }
     var offlineAccounts by remember { mutableStateOf(OfflineAccountPreferences.loadAccounts()) }
     var accountMenuExpanded by remember { mutableStateOf(false) }
+    var skinDialogOpen by remember { mutableStateOf(false) }
+    var skinRevision by remember { mutableStateOf(0) }
     var showAddOfflineAccountDialog by remember { mutableStateOf(false) }
     var newOfflineUsername by remember { mutableStateOf("") }
 
@@ -1498,15 +1698,20 @@ fun App() {
         }
     }
 
+    SideEffect { dlgPalette = DlgPalette(Accent, SurfaceB, TextMuted) }
+
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Accent,
-            onPrimary = Color(0xFF35275E),
+            // Цвет текста на кнопках зависит от яркости акцента: тёмный на светлом, белый на тёмном.
+            onPrimary = if (Accent.luminance() > 0.45f) Color(0xFF10201C) else Color.White,
             secondary = Accent,
             background = AppBg,
             surface = SurfaceA,
             onSurface = TextMain
         ),
+        // Скругление выпадающих и контекстных меню (по умолчанию у них extraSmall = 4 dp).
+        shapes = androidx.compose.material3.Shapes(extraSmall = RoundedCornerShape(16.dp)),
         typography = Typography().let { t ->
             val sansBold = interfaceFontFamily
             t.copy(
@@ -1528,122 +1733,314 @@ fun App() {
             )
         }
     ) {
+        val baseDensity = LocalDensity.current
         CompositionLocalProvider(
             LocalTextStyle provides LocalTextStyle.current.copy(
                 fontFamily = interfaceFontFamily,
                 fontWeight = FontWeight.Bold
-            )
+            ),
+            // Масштаб интерфейса: растягивает и размеры, и текст сразу во всём лаунчере (меню и диалоги тоже).
+            LocalDensity provides Density(baseDensity.density * uiScale, baseDensity.fontScale)
         ) {
-        Row(Modifier.fillMaxSize().background(AppBg)) {
+        Box(Modifier.fillMaxSize().background(AppBg)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(AppBg)
+                // Ctrl+Shift + колесо мыши меняет масштаб интерфейса, как в браузере.
+                .onPointerEvent(PointerEventType.Scroll, PointerEventPass.Initial) { event ->
+                    if (event.keyboardModifiers.isCtrlPressed && event.keyboardModifiers.isShiftPressed) {
+                        val dy = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                        if (dy != 0f) {
+                            val stepped = uiScale + if (dy < 0f) 0.1f else -0.1f
+                            val next = (Math.round(stepped * 10f) / 10f).coerceIn(0.8f, 1.6f)
+                            if (next != uiScale) {
+                                uiScale = next
+                                uiScalePending = next
+                                try { ThemePreferences.saveProperty("uiScale", next.toString()) } catch (_: Exception) { }
+                            }
+                            scaleHintTick++
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+        ) {
+            if (scaleHintVisible) {
+                Surface(
+                    color = SurfaceB,
+                    shape = RoundedCornerShape(50),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Accent.copy(alpha = 0.5f)),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).zIndex(10f)
+                ) {
+                    Text(
+                        tr("Масштаб: {0}%", Math.round(uiScale * 100)),
+                        color = TextMain,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                    )
+                }
+            }
 
+            // Боковая панель: в покое узкая (только значки), при наведении курсора плавно раскрывается поверх страницы.
+            // Маска логотипа (тёмный рисунок «M» с прозрачностью): рисуется поверх акцентного фона, поэтому значок следует цвету темы.
+            val logoMask = remember {
+                try {
+                    androidx.compose.ui.res.useResource("logo_mask.png") { androidx.compose.ui.res.loadImageBitmap(it) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val sideSource = remember { MutableInteractionSource() }
+            val sideHovered by sideSource.collectIsHoveredAsState()
+            // После выбора вкладки панель сворачивается, даже если курсор ещё на ней; снова раскроется, когда курсор уйдёт и вернётся.
+            var sideSuppressed by remember { mutableStateOf(false) }
+            LaunchedEffect(currentPage) { sideSuppressed = true }
+            LaunchedEffect(sideHovered) { if (!sideHovered) sideSuppressed = false }
+            val sideOpen = sideHovered && !sideSuppressed
+            val sideFrac by animateFloatAsState(
+                if (sideOpen) 1f else 0f,
+                if (sideOpen) tween(420, easing = FastOutSlowInEasing) else tween(360, easing = FastOutSlowInEasing),
+                label = "sideFrac"
+            )
+            // Подписи проявляются чуть позже, чем раскрывается панель, и исчезают раньше.
+            val textFrac = ((sideFrac - 0.45f) / 0.55f).coerceIn(0f, 1f)
+            if (sideFrac > 0.01f) {
+                // Когда панель раскрыта, остальное окно слегка затемняется, а у края панели ложится тень.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .zIndex(0.5f)
+                        .graphicsLayer { alpha = sideFrac }
+                        .background(Color.Black.copy(alpha = 0.4f))
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .zIndex(0.9f)
+                        .offset(x = (68f + 136f * sideFrac).dp)
+                        .width(28.dp)
+                        .fillMaxHeight()
+                        .graphicsLayer { alpha = sideFrac }
+                        .background(androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(Color.Black.copy(alpha = 0.5f), Color.Transparent)))
+                )
+            }
             Column(
                 Modifier
-                    .width(204.dp)
+                    .align(Alignment.TopStart)
+                    .zIndex(1f)
+                    .width((68f + 136f * sideFrac).dp)
                     .fillMaxHeight()
+                    .hoverable(sideSource)
                     .background(SurfaceA)
+                    .clipToBounds()
                     .padding(12.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        color = Accent,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.size(42.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.Computer,
-                                contentDescription = null,
-                                tint = Color.White
-                            )
-                        }
-                    }
+                Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // Логотип лаунчера: значок перекрашивается в акцентный цвет темы.
+                    LogoMark(42.dp, Accent, logoMask)
 
                     Spacer(Modifier.width(10.dp))
 
-                    Column {
+                    Column(Modifier.graphicsLayer { alpha = textFrac }) {
                         Text(
                             "MATERIAL",
                             color = TextMain,
                             fontWeight = FontWeight.Black,
-                            fontSize = 17.sp
+                            fontSize = 15.sp,
+                            lineHeight = 17.sp,
+                            letterSpacing = 1.sp,
+                            maxLines = 1,
+                            softWrap = false
                         )
                         Text(
                             "CLIENT",
                             color = Accent,
-                            letterSpacing = 3.sp,
-                            fontSize = 11.sp,
-                            maxLines = 1
+                            fontWeight = FontWeight.Black,
+                            fontSize = 15.sp,
+                            lineHeight = 17.sp,
+                            letterSpacing = 1.sp,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
 
-                Spacer(Modifier.height(30.dp))
+                // Группа разделов стоит по вертикали посередине панели.
+                Spacer(Modifier.weight(1f))
 
-                Text(
-                    tr("БИБЛИОТЕКА"),
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.5.sp
-                )
 
-                Spacer(Modifier.height(10.dp))
-
-                listOf(
+                // Основные разделы сверху, «Настройки» отдельно внизу.
+                val topNav = listOf(
+                    "Главная" to Icons.Default.Home,
                     "Экземпляры" to Icons.Default.Computer,
-                    "Каталог модов" to Icons.Default.Extension,
-                    "Установленные моды" to Icons.Default.Build,
-                    "Журнал игры" to Icons.Default.Info,
-                    "Настройки" to Icons.Default.Settings
-                ).forEach { (label, icon) ->
-                    val selected = currentPage == label
-
-                    Surface(
-                        color = if (selected) AccentSoft else Color.Transparent,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
+                    "Каталог модов" to Icons.Default.Extension
+                )
+                // Раздел «Установленные моды» открывается из меню экземпляра, подсвечиваем «Экземпляры».
+                val topIndex = topNav.indexOfFirst { it.first == currentPage || (it.first == "Экземпляры" && currentPage == "Установленные моды") }
+                val pillY by androidx.compose.animation.core.animateDpAsState(
+                    (topIndex.coerceAtLeast(0) * 56).dp,
+                    androidx.compose.animation.core.spring(dampingRatio = 0.62f, stiffness = 380f),
+                    label = "navPill"
+                )
+                val pillAlpha by animateFloatAsState(if (topIndex >= 0) 1f else 0f, tween(220), label = "navPillAlpha")
+                Box(Modifier.fillMaxWidth()) {
+                    // Подсветка выбранного раздела плавно «переезжает» между пунктами с лёгкой пружиной.
+                    Box(
+                        Modifier
+                            .offset(y = pillY)
                             .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                            .clickable { currentPage = label }
+                            .height(46.dp)
+                            .graphicsLayer { alpha = pillAlpha }
+                            .background(AccentSoft, RoundedCornerShape(12.dp))
                     ) {
-                        Row(
-                            Modifier.padding(horizontal = 12.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                icon,
-                                contentDescription = null,
-                                tint = if (selected) Accent else TextMuted
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                tr(label),
-                                color = if (selected) TextMain else TextMuted,
-                                fontWeight = if (selected) FontWeight.SemiBold
-                                else FontWeight.Normal,
-                                fontSize = 13.sp
-                            )
+                        Box(
+                            Modifier
+                                .align(Alignment.CenterStart)
+                                .width(4.dp)
+                                .height(22.dp)
+                                .background(Accent, RoundedCornerShape(topEnd = 4.dp, bottomEnd = 4.dp))
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        topNav.forEachIndexed { index, (label, icon) ->
+                            SidebarItem(label, icon, index == topIndex, false, textFrac, Accent, AccentSoft, TextMain, TextMuted) { currentPage = label }
                         }
                     }
                 }
 
                 Spacer(Modifier.weight(1f))
 
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-
-                Spacer(Modifier.height(12.dp))
-
-                Text("MATERIAL CLIENT", color = TextMuted, fontSize = 10.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(status, color = TextMain, fontSize = 12.sp)
+                SidebarItem("Настройки", Icons.Default.Settings, currentPage == "Настройки", true, textFrac, Accent, AccentSoft, TextMain, TextMuted) { currentPage = "Настройки" }
             }
 
 
+            // Запуск игры нужен и на «Главной», и в нижней панели «Экземпляров».
+            val startGame: (Instance?) -> Unit = startGame@{ profileArg ->
+                if (installing || gameRunning) return@startGame
+                                val profile = profileArg
+
+                                if (profile == null) {
+                                    gameStatus = tr("Сначала выбери профиль")
+                                } else {
+                                    val username = offlineUsername.trim()
+                                    val usernameProblem =
+                                        OfflineAccountPreferences.validateUsername(username)
+
+                                    if (usernameProblem != null) {
+                                        gameStatus = usernameProblem
+                                    } else {
+                                        gameRunning = true
+                                        gameStopRequested = false
+                                        gameProcess = null
+                                        runningInstance = profile.name
+                                        gameStatus = tr("Запускаем Minecraft…")
+
+                                        val startedAt = System.currentTimeMillis()
+                                        scope.launch {
+                                            try {
+                                                val result = withContext(
+                                                    kotlinx.coroutines.Dispatchers.IO
+                                                ) {
+                                                    OfflineAccountPreferences.saveUsername(username)
+                                                    // Скин ника кладём в папку экземпляра для CustomSkinLoader (если скин выбран).
+                                                    try { OfflineSkins.applyTo(profile.name, username) } catch (_: Exception) { }
+
+                                                    // Проверка файлов, выбор версии (для Forge это установленный
+                                                    // профиль Forge) и запуск выполняются вне UI-потока.
+                                                    MinecraftLauncher.launchProfile(
+                                                        baseVersion = profile.version,
+                                                        loader = profile.loader,
+                                                        profileName = profile.name,
+                                                        username = username,
+                                                        javaPath = javaPath.trim(),
+                                                        memoryMb = profile.memoryMb,
+                                                        extraJvmArgs = profile.jvmArgs,
+                                                        // Скачивание Java перед запуском: показываем, что происходит.
+                                                        onStatus = { message -> gameStatus = message }
+                                                    )
+                                                }
+
+                                                gameStatus = result.message
+
+                                                val process = result.process
+                                                if (result.success && process == null) {
+                                                    gameStatus = tr("Процесс Minecraft не создан")
+                                                } else if (process != null) {
+                                                    gameProcess = process
+                                                    val playedAt = System.currentTimeMillis()
+                                                    profiles = profiles.map { if (it.name == profile.name) it.copy(lastPlayed = playedAt) else it }
+                                                    withContext(kotlinx.coroutines.Dispatchers.IO) { ProfileStore.save(profiles) }
+                                                    val exitCode = withContext(
+                                                        kotlinx.coroutines.Dispatchers.IO
+                                                    ) {
+                                                        process.waitFor()
+                                                    }
+                                                    // Учитываем время игры (сессия короче секунды не считается).
+                                                    val sessionSeconds = (System.currentTimeMillis() - playedAt) / 1000
+                                                    profiles = PlayTime.add(profiles, profile.name, sessionSeconds)
+                                                    withContext(kotlinx.coroutines.Dispatchers.IO) { ProfileStore.save(profiles) }
+
+                                                    // После падения ищем в журналах понятную причину.
+                                                    // Если игру закрыл сам пользователь кнопкой, это не сбой: без подсказок и ошибки.
+                                                    val stopped = gameStopRequested
+                                                    val crashHint = if (exitCode == 0 || stopped) null else withContext(
+                                                        kotlinx.coroutines.Dispatchers.IO
+                                                    ) {
+                                                        try {
+                                                            GameLogs.load(profile.name, GameLogs.LAUNCH).hints.firstOrNull()
+                                                                ?: GameLogs.load(profile.name, GameLogs.CRASH)
+                                                                    .takeIf { (it.file?.lastModified() ?: 0L) >= startedAt - 5_000 }
+                                                                    ?.hints?.firstOrNull()
+                                                        } catch (_: Exception) {
+                                                            null
+                                                        }
+                                                    }
+                                                    if (exitCode != 0 && !stopped) logInstance = profile.name
+
+                                                    gameStatus = if (stopped) {
+                                                        tr("Minecraft закрыт")
+                                                    } else if (exitCode == 0) {
+                                                        tr("Minecraft завершил работу (код 0)")
+                                                    } else {
+                                                        tr("Ошибка: Minecraft завершился с кодом {0}. ", exitCode) +
+                                                            (crashHint?.let { "$it " } ?: "") +
+                                                            tr("Подробности: страница «Журнал игры».")
+                                                    }
+                                                }
+                                            } catch (e: Exception) {
+                                                gameStatus =
+                                                    tr("Ошибка запуска: {0}", e.message ?: tr("неизвестная ошибка"))
+                                            } finally {
+                                                gameRunning = false
+                                                gameProcess = null
+                                                runningInstance = ""
+                                            }
+                                        }
+                                    }
+                                }
+            }
+
+            // Смена раздела: старая страница уезжает вверх и ещё видна, новая заезжает снизу (как листание).
+            AnimatedContent(
+                targetState = currentPage,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 68.dp)
+                    // Страница чуть отъезжает вправо вместе с раскрытием панели.
+                    .graphicsLayer { translationX = 18.dp.toPx() * sideFrac }
+                    .background(AppBg),
+                transitionSpec = {
+                    (slideInVertically(tween(320, easing = FastOutSlowInEasing)) { (it * 0.4f).toInt() } + fadeIn(tween(240))) togetherWith
+                        (slideOutVertically(tween(320, easing = FastOutSlowInEasing)) { -(it * 0.4f).toInt() } + fadeOut(tween(240)))
+                },
+                label = "page"
+            ) { animPage ->
             Column(
                 Modifier
                     .fillMaxSize()
-                    .background(AppBg)
                     .then(
-                        if (currentPage == "Настройки") Modifier.verticalScroll(rememberScrollState())
+                        if (animPage == "Настройки" || animPage == "Главная") Modifier.verticalScroll(rememberScrollState())
                         else Modifier
                     )
                     .padding(horizontal = 30.dp, vertical = 26.dp)
@@ -1678,7 +2075,7 @@ fun App() {
                     }
                 }
 
-                if (currentPage == "Экземпляры") {
+                if (animPage == "Экземпляры") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1686,7 +2083,7 @@ fun App() {
                     ) {
                         Column {
                             Text(
-                                tr(currentPage),
+                                tr(animPage),
                                 fontSize = 28.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TextMain
@@ -1697,19 +2094,10 @@ fun App() {
                                 color = TextMuted
                             )
                         }
-                        Button(onClick = {
-                            newName = "Minecraft $newVersion"
-                            createError = null
-                            showCreateDialog = true
-                        }) {
-                            Icon(Icons.Default.Add, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(tr("Создать экземпляр"))
-                        }
                     }
                 } else {
                     Text(
-                        tr(currentPage),
+                        tr(animPage),
                         fontSize = 28.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextMain
@@ -1718,7 +2106,199 @@ fun App() {
 
                 Spacer(Modifier.height(6.dp))
 
-                when (currentPage) {
+                when (animPage) {
+                    "Главная" -> {
+                        Text(
+                            if (selectedProfile != null) tr("Рад видеть тебя, {0}!", offlineUsername.trim().ifBlank { "Player" })
+                            else tr("Создай первый экземпляр, чтобы начать играть"),
+                            color = TextMuted
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        // Большая карточка: выбранный экземпляр и быстрый запуск.
+                        Surface(color = SurfaceA, shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.padding(22.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(18.dp)
+                            ) {
+                                Box(
+                                    Modifier.size(72.dp).background(AccentSoft, RoundedCornerShape(20.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.Computer, contentDescription = null, tint = Accent, modifier = Modifier.size(38.dp))
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(tr("Продолжить игру"), color = TextMuted, fontSize = 13.sp)
+                                    Text(
+                                        selectedProfile?.name ?: tr("Нет профиля"),
+                                        color = TextMain,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        selectedProfile?.let {
+                                            val played = if (it.playTimeSec >= 60) " · " + tr("Играл: {0}", PlayTime.format(it.playTimeSec)) else ""
+                                            "${it.version} • ${it.loader}$played"
+                                        } ?: "",
+                                        color = Accent,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (selectedProfile != null) {
+                                    Button(
+                                        enabled = !installing && !gameRunning,
+                                        onClick = { startGame(selectedProfile) },
+                                        modifier = Modifier.height(48.dp).widthIn(min = 160.dp).bouncy(1.03f, 0.95f)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (gameRunning) tr("Запуск…") else tr("Играть"), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { currentPage = "Экземпляры"; showCreateDialog = true },
+                                        modifier = Modifier.height(48.dp).bouncy(1.03f, 0.95f)
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(tr("Создать экземпляр"), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        // Короткая сводка.
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            val totalSec = profiles.sumOf { it.playTimeSec }
+                            listOf(
+                                tr("Экземпляров") to profiles.size.toString(),
+                                tr("Всего в игре") to if (totalSec >= 60) PlayTime.format(totalSec) else "—",
+                                tr("Версия лаунчера") to AppInfo.VERSION
+                            ).forEach { (label, value) ->
+                                Surface(color = SurfaceA, shape = RoundedCornerShape(18.dp), modifier = Modifier.weight(1f)) {
+                                    Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+                                        Text(label, color = TextMuted, fontSize = 12.sp)
+                                        Text(value, color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(22.dp))
+                        Surface(
+                            color = AccentSoft,
+                            shape = RoundedCornerShape(18.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Accent.copy(alpha = 0.3f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                var releaseNotes by remember { mutableStateOf(ReleaseNotes.cached) }
+                                var releaseFailed by remember { mutableStateOf(false) }
+                                LaunchedEffect(Unit) {
+                                    if (ReleaseNotes.cached == null) {
+                                        try {
+                                            val loaded = withContext(Dispatchers.IO) { Updater.latestNotes(AppInfo.updateRepo()) }
+                                            ReleaseNotes.cached = loaded
+                                            releaseNotes = loaded
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            releaseFailed = true
+                                        }
+                                    }
+                                }
+                                val notes = releaseNotes
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        if (notes != null) tr("Что нового в {0}", notes.tag) else tr("Что нового"),
+                                        color = Accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (notes != null && notes.pageUrl.isNotBlank()) {
+                                        TextButton(onClick = {
+                                            try { if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(java.net.URI(notes.pageUrl)) } catch (_: Exception) { }
+                                        }) { Text(tr("Открыть на GitHub")) }
+                                    }
+                                }
+                                when {
+                                    notes != null && notes.lines.isNotEmpty() ->
+                                        notes.lines.forEach { Text("• $it", color = TextMain, fontSize = 13.sp) }
+                                    notes != null -> Text(tr("В описании релиза пока нет изменений."), color = TextMuted, fontSize = 13.sp)
+                                    releaseFailed -> Text(tr("Не удалось загрузить изменения с GitHub."), color = TextMuted, fontSize = 13.sp)
+                                    else -> Text(tr("Загружаем изменения…"), color = TextMuted, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        // Новости Minecraft: последние заметки об обновлениях с сайта Mojang.
+                        Spacer(Modifier.height(22.dp))
+                        Text(tr("Новости"), fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(10.dp))
+                        var newsList by remember { mutableStateOf(MinecraftNews.cached) }
+                        var newsFailed by remember { mutableStateOf(false) }
+                        LaunchedEffect(Unit) {
+                            if (MinecraftNews.cached == null) {
+                                try {
+                                    val loaded = MinecraftNews.fetch()
+                                    MinecraftNews.cached = loaded
+                                    newsList = loaded
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    newsFailed = true
+                                }
+                            }
+                        }
+                        val shownNews = newsList
+                        when {
+                            shownNews != null && shownNews.isNotEmpty() -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                shownNews.chunked(5).forEach { row ->
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        row.forEach { item ->
+                                            Surface(
+                                                color = SurfaceA,
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                                                modifier = Modifier.weight(1f).bouncy(1.02f, 0.98f).clip(RoundedCornerShape(12.dp)).clickable {
+                                                    try { if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(java.net.URI(item.url)) } catch (_: Exception) { }
+                                                }
+                                            ) {
+                                                Column {
+                                                    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+                                                        NewsThumbnail(item.imageUrl, Accent, AccentSoft)
+                                                        Surface(
+                                                            color = Color.Black.copy(alpha = 0.6f),
+                                                            shape = RoundedCornerShape(50),
+                                                            modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                                                        ) {
+                                                            Text(
+                                                                if (item.type == "snapshot") tr("Снапшот") else tr("Релиз"),
+                                                                color = Accent,
+                                                                fontSize = 10.sp,
+                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(item.title, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                        if (item.summary.isNotBlank()) {
+                                                            Text(item.summary, color = TextMuted, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
+                                    }
+                                }
+                            }
+                            newsFailed -> Text(tr("Не удалось загрузить новости. Проверь интернет."), color = TextMuted, fontSize = 13.sp)
+                            else -> Text(tr("Загружаем новости…"), color = TextMuted, fontSize = 13.sp)
+                        }
+                        Spacer(Modifier.height(14.dp))
+                    }
                     "Экземпляры" -> {
                         Spacer(Modifier.height(14.dp))
                         if (profiles.size > 1) {
@@ -1829,6 +2409,9 @@ fun App() {
                                     if (catalogKind != ContentKind.MOD || modLoaderFilter == "Все") null else modLoaderFilter,
                                     catalogKind.projectType
                                 )
+                            } catch (e: CancellationException) {
+                                // Поиск перезапускается при вводе и смене раздела: отмена не ошибка и на экран не попадает.
+                                throw e
                             } catch (e: Exception) {
                                 modsError = e.message ?: tr("Не удалось загрузить моды")
                             } finally {
@@ -1954,12 +2537,14 @@ fun App() {
                                             else if (catalogKind != ContentKind.MOD) scope.launch {
                                                 modInstallStatus = tr("Скачиваем {0}…", mod.title)
                                                 try { modInstallStatus = ModrinthApi.installContent(catalogKind, mod.id, target) { progress -> modInstallStatus = progress } }
+                                                catch (e: CancellationException) { throw e }
                                                 catch (e: Exception) { modInstallStatus = tr("Ошибка установки {0}: {1}", mod.title, e.message ?: e.javaClass.simpleName) }
                                             }
                                             else if (modLoaderFilter != "Все" && !target.loader.equals(modLoaderFilter, true)) { modInstallStatus = tr("Ошибка: выбранный экземпляр использует {0}, а фильтр — {1}", target.loader, modLoaderFilter) }
                                             else scope.launch {
                                                 modInstallStatus = tr("Скачиваем {0}…", mod.title)
                                                 try { modInstallStatus = ModrinthApi.installLatestCompatible(mod.id, target) { progress -> modInstallStatus = progress } }
+                                                catch (e: CancellationException) { throw e }
                                                 catch (e: Exception) { modInstallStatus = tr("Ошибка установки {0}: {1}", mod.title, e.message ?: e.javaClass.simpleName) }
                                             }
                                             }) { Text(tr("Установить в экземпляр")) }
@@ -2169,8 +2754,10 @@ fun App() {
                         }
 
                         if (modDeleteTarget != null) {
+                            val dialogAnim = rememberDialogAnim()
                             AlertDialog(
-                                onDismissRequest = { modDeleteTarget = null },
+                                modifier = Modifier.dialogPop(dialogAnim),
+                                onDismissRequest = { dialogAnim.close { modDeleteTarget = null } },
                                 title = { Text(tr("Удалить мод?")) },
                                 text = {
                                     Text(tr("Файл {0} будет удалён с диска без возможности восстановления.", modDeleteTarget?.fileName ?: ""))
@@ -2182,10 +2769,10 @@ fun App() {
                                             installedModsStatus = InstalledMods.delete(modTargetInstance, target.fileName).orEmpty()
                                             installedModsRefresh += 1
                                         }
-                                        modDeleteTarget = null
+                                        dialogAnim.close { modDeleteTarget = null }
                                     }) { Text(tr("Удалить")) }
                                 },
-                                dismissButton = { TextButton(onClick = { modDeleteTarget = null }) { Text(tr("Отмена")) } }
+                                dismissButton = { TextButton(onClick = { dialogAnim.close { modDeleteTarget = null } }) { Text(tr("Отмена")) } }
                             )
                         }
                     }
@@ -2353,7 +2940,6 @@ fun App() {
                             listOf(
                                 "look" to "Внешний вид",
                                 "java" to "Java и память",
-                                "skin" to "Скин",
                                 "network" to "Сеть",
                                 "about" to "О лаунчере"
                             ).forEach { (tabId, tabLabel) ->
@@ -2361,7 +2947,7 @@ fun App() {
                                 Surface(
                                     color = if (tabSelected) AccentSoft else Color.Transparent,
                                     shape = RoundedCornerShape(50),
-                                    modifier = Modifier.clickable { settingsTab = tabId }
+                                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable { settingsTab = tabId }
                                 ) {
                                     Text(
                                         tr(tabLabel),
@@ -2376,7 +2962,20 @@ fun App() {
                         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                         Spacer(Modifier.height(16.dp))
 
-                        if (settingsTab == "look") {
+                        // Смена вкладки настроек: содержимое сдвигается вбок в сторону новой вкладки и плавно проявляется.
+                        val settingsTabOrder = listOf("look", "java", "network", "about")
+                        AnimatedContent(
+                            targetState = settingsTab,
+                            modifier = Modifier.fillMaxWidth(),
+                            transitionSpec = {
+                                val dir = if (settingsTabOrder.indexOf(targetState) >= settingsTabOrder.indexOf(initialState)) 1 else -1
+                                (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { dir * (it / 6) } + fadeIn(tween(220))) togetherWith
+                                    (slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { -dir * (it / 6) } + fadeOut(tween(180)))
+                            },
+                            label = "settingsTab"
+                        ) { animTab ->
+                        Column(Modifier.fillMaxWidth()) {
+                        if (animTab == "look") {
                         Text(tr("Язык интерфейса"), fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2407,32 +3006,55 @@ fun App() {
                         Spacer(Modifier.height(12.dp))
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            listOf("Бирюзовый", "Фиолетовый", "Синий", "Розовый", "Оранжевый", "Свой цвет").forEach { option ->
-                                val swatch = when (option) {
-                                    "Фиолетовый" -> Color(0xFFB9A2FF)
-                                    "Синий" -> Color(0xFF82B1FF)
-                                    "Розовый" -> Color(0xFFFF9ECF)
-                                    "Оранжевый" -> Color(0xFFFFB86B)
-                                    else -> Color(0xFF72E5D1)
+                            AccentPalette.forEach { (name, swatch) ->
+                                val picked = accentChoice == name
+                                Box(
+                                    Modifier
+                                        .size(40.dp)
+                                        .bouncy(1.12f, 0.9f)
+                                        .clip(CircleShape)
+                                        .background(swatch)
+                                        .border(if (picked) 3.dp else 1.dp, if (picked) TextMain else Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .clickable { accentChoice = name; ThemePreferences.save(accentChoice, customHex) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (picked) Icon(Icons.Default.Check, contentDescription = tr(name), tint = Color(0xFF10201C), modifier = Modifier.size(22.dp))
                                 }
-                                FilterChip(
-                                    selected = accentChoice == option,
-                                    onClick = { accentChoice = option; ThemePreferences.save(accentChoice, customHex) },
-                                    label = { Text(tr(option)) },
-                                    leadingIcon = {
-                                        Surface(
-                                            color = swatch,
-                                            shape = RoundedCornerShape(50),
-                                            modifier = Modifier.size(12.dp)
-                                        ) {}
-                                    }
+                            }
+                            FilterChip(
+                                selected = accentChoice == "Свой цвет",
+                                onClick = { accentChoice = "Свой цвет"; ThemePreferences.save(accentChoice, customHex) },
+                                label = { Text(tr("Свой цвет")) },
+                                modifier = Modifier.height(40.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            tr("Выбран цвет: {0}", tr(accentChoice)),
+                            color = TextMuted,
+                            fontSize = 12.sp
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(tr("Режим AMOLED"), fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    tr("Чёрный фон и почти чёрные панели: экономит заряд на OLED-экранах и выглядит глубже."),
+                                    color = TextMuted,
+                                    fontSize = 13.sp
                                 )
                             }
+                            Switch(
+                                checked = amoled,
+                                onCheckedChange = {
+                                    amoled = it
+                                    try { ThemePreferences.saveProperty("amoled", it.toString()) } catch (_: Exception) { }
+                                }
+                            )
                         }
-
                         if (accentChoice == "Свой цвет") {
                             Spacer(Modifier.height(10.dp))
                             FlowRow(
@@ -2495,6 +3117,31 @@ fun App() {
                         }
                         Spacer(Modifier.height(20.dp))
 
+                        Text(tr("Масштаб интерфейса"), fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            tr("{0}% — подходит, если при развёрнутом окне всё слишком мелкое", (uiScalePending * 100).toInt()),
+                            color = TextMuted,
+                            fontSize = 13.sp
+                        )
+                        Slider(
+                            value = uiScalePending,
+                            onValueChange = { uiScalePending = it },
+                            onValueChangeFinished = {
+                                uiScale = uiScalePending
+                                try { ThemePreferences.saveProperty("uiScale", uiScale.toString()) } catch (_: Exception) { }
+                            },
+                            valueRange = 0.8f..1.6f,
+                            steps = 7,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                uiScalePending = 1.0f
+                                uiScale = 1.0f
+                                try { ThemePreferences.saveProperty("uiScale", "1.0") } catch (_: Exception) { }
+                            }) { Text(tr("Сбросить масштаб")) }
+                        }
+                        Spacer(Modifier.height(20.dp))
                         Text(
                             tr("Размер карточек экземпляров"),
                             fontSize = 18.sp,
@@ -2523,11 +3170,7 @@ fun App() {
 
                         }
 
-                        if (settingsTab == "skin") {
-                            SkinSettings(offlineUsername.trim(), profiles)
-                        }
-
-                        if (settingsTab == "java") {
+                        if (animTab == "java") {
                         Text(
                             tr("Настройки лаунчера"),
                             fontSize = 18.sp,
@@ -2743,7 +3386,7 @@ fun App() {
 
                         }
 
-                        if (settingsTab == "about") {
+                        if (animTab == "about") {
                             Text("Material Client", fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.height(6.dp))
                             Text(tr("Версия {0}", AppInfo.VERSION), color = TextMuted)
@@ -2778,7 +3421,7 @@ fun App() {
                             }
                         }
 
-                        if (settingsTab == "network") {
+                        if (animTab == "network") {
                         Text(
                             tr("Сеть"),
                             color = TextMain,
@@ -2866,115 +3509,14 @@ fun App() {
                             fontSize = 12.sp
                         )
                         }
+                        }
+                        }
                     }
                 }
 
 
-                if (currentPage == "Экземпляры") {
-                    val startGame: (Instance?) -> Unit = startGame@{ profileArg ->
-                        if (installing || gameRunning) return@startGame
-                                        val profile = profileArg
 
-                                        if (profile == null) {
-                                            gameStatus = tr("Сначала выбери профиль")
-                                        } else {
-                                            val username = offlineUsername.trim()
-                                            val usernameProblem =
-                                                OfflineAccountPreferences.validateUsername(username)
-
-                                            if (usernameProblem != null) {
-                                                gameStatus = usernameProblem
-                                            } else {
-                                                gameRunning = true
-                                                gameStopRequested = false
-                                                gameProcess = null
-                                                runningInstance = profile.name
-                                                gameStatus = tr("Запускаем Minecraft…")
-
-                                                val startedAt = System.currentTimeMillis()
-                                                scope.launch {
-                                                    try {
-                                                        val result = withContext(
-                                                            kotlinx.coroutines.Dispatchers.IO
-                                                        ) {
-                                                            OfflineAccountPreferences.saveUsername(username)
-                                                            // Скин ника кладём в папку экземпляра для CustomSkinLoader (если скин выбран).
-                                                            try { OfflineSkins.applyTo(profile.name, username) } catch (_: Exception) { }
-
-                                                            // Проверка файлов, выбор версии (для Forge это установленный
-                                                            // профиль Forge) и запуск выполняются вне UI-потока.
-                                                            MinecraftLauncher.launchProfile(
-                                                                baseVersion = profile.version,
-                                                                loader = profile.loader,
-                                                                profileName = profile.name,
-                                                                username = username,
-                                                                javaPath = javaPath.trim(),
-                                                                memoryMb = profile.memoryMb,
-                                                                extraJvmArgs = profile.jvmArgs,
-                                                                // Скачивание Java перед запуском: показываем, что происходит.
-                                                                onStatus = { message -> gameStatus = message }
-                                                            )
-                                                        }
-
-                                                        gameStatus = result.message
-
-                                                        val process = result.process
-                                                        if (result.success && process == null) {
-                                                            gameStatus = tr("Процесс Minecraft не создан")
-                                                        } else if (process != null) {
-                                                            gameProcess = process
-                                                            val playedAt = System.currentTimeMillis()
-                                                            profiles = profiles.map { if (it.name == profile.name) it.copy(lastPlayed = playedAt) else it }
-                                                            withContext(kotlinx.coroutines.Dispatchers.IO) { ProfileStore.save(profiles) }
-                                                            val exitCode = withContext(
-                                                                kotlinx.coroutines.Dispatchers.IO
-                                                            ) {
-                                                                process.waitFor()
-                                                            }
-                                                            // Учитываем время игры (сессия короче секунды не считается).
-                                                            val sessionSeconds = (System.currentTimeMillis() - playedAt) / 1000
-                                                            profiles = PlayTime.add(profiles, profile.name, sessionSeconds)
-                                                            withContext(kotlinx.coroutines.Dispatchers.IO) { ProfileStore.save(profiles) }
-
-                                                            // После падения ищем в журналах понятную причину.
-                                                            // Если игру закрыл сам пользователь кнопкой, это не сбой: без подсказок и ошибки.
-                                                            val stopped = gameStopRequested
-                                                            val crashHint = if (exitCode == 0 || stopped) null else withContext(
-                                                                kotlinx.coroutines.Dispatchers.IO
-                                                            ) {
-                                                                try {
-                                                                    GameLogs.load(profile.name, GameLogs.LAUNCH).hints.firstOrNull()
-                                                                        ?: GameLogs.load(profile.name, GameLogs.CRASH)
-                                                                            .takeIf { (it.file?.lastModified() ?: 0L) >= startedAt - 5_000 }
-                                                                            ?.hints?.firstOrNull()
-                                                                } catch (_: Exception) {
-                                                                    null
-                                                                }
-                                                            }
-                                                            if (exitCode != 0 && !stopped) logInstance = profile.name
-
-                                                            gameStatus = if (stopped) {
-                                                                tr("Minecraft закрыт")
-                                                            } else if (exitCode == 0) {
-                                                                tr("Minecraft завершил работу (код 0)")
-                                                            } else {
-                                                                tr("Ошибка: Minecraft завершился с кодом {0}. ", exitCode) +
-                                                                    (crashHint?.let { "$it " } ?: "") +
-                                                                    tr("Подробности: страница «Журнал игры».")
-                                                            }
-                                                        }
-                                                    } catch (e: Exception) {
-                                                        gameStatus =
-                                                            tr("Ошибка запуска: {0}", e.message ?: tr("неизвестная ошибка"))
-                                                    } finally {
-                                                        gameRunning = false
-                                                        gameProcess = null
-                                                        runningInstance = ""
-                                                    }
-                                                }
-                                            }
-                                        }
-                    }
+                if (animPage == "Экземпляры") {
                     val shownProfiles = InstanceSort.sort(
                         if (instanceQuery.isBlank()) profiles else profiles.filter {
                             it.name.contains(instanceQuery.trim(), ignoreCase = true) ||
@@ -2999,7 +3541,7 @@ fun App() {
                                 )
                                 if (profiles.isEmpty()) {
                                     Spacer(Modifier.height(16.dp))
-                                    Button(onClick = {
+                                    Button(modifier = Modifier.bouncy(1.04f, 0.94f), onClick = {
                                         newName = "Minecraft $newVersion"
                                         createError = null
                                         showCreateDialog = true
@@ -3021,15 +3563,24 @@ fun App() {
                     ) {
                         gridItems(shownProfiles, key = { it.name }) { profile ->
                             val selected = profile.name == selectedName
-                            Box {
+                            val cardHover = remember { MutableInteractionSource() }
+                            val hovered by cardHover.collectIsHoveredAsState()
+                            val cardScaleAnim by animateFloatAsState(if (hovered) 1.03f else 1f, tween(130), label = "cardScale")
+                            val cardBg by animateColorAsState(if (selected) AccentSoft else SurfaceA, tween(180), label = "cardBg")
+                            val cardBorder by animateColorAsState(if (selected) Accent else Color.White.copy(alpha = 0.07f), tween(180), label = "cardBorder")
+                            val menuDensity = androidx.compose.ui.platform.LocalDensity.current
+                            var cardBoxSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+                            Box(Modifier.onSizeChanged { cardBoxSize = it }) {
                             Surface(
-                                color = if (selected) AccentSoft else SurfaceA,
+                                color = cardBg,
                                 shape = RoundedCornerShape(12.dp),
                                 border = androidx.compose.foundation.BorderStroke(
                                     if (selected) 1.5.dp else 1.dp,
-                                    if (selected) Accent else Color.White.copy(alpha = 0.07f)
+                                    cardBorder
                                 ),
                                 modifier = Modifier.fillMaxWidth().height(140.dp)
+                                    .graphicsLayer { scaleX = cardScaleAnim; scaleY = cardScaleAnim }
+                                    .hoverable(cardHover)
                                     .pointerInput(profile.name) {
                                         awaitPointerEventScope {
                                             while (true) {
@@ -3086,6 +3637,14 @@ fun App() {
                                     }
                                 }
                             }
+                            if (profile.pinned) {
+                                Icon(
+                                    Icons.Default.PushPin,
+                                    contentDescription = null,
+                                    tint = Accent,
+                                    modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 8.dp).size(14.dp)
+                                )
+                            }
                             if (gameRunning && runningInstance == profile.name) {
                                 Surface(
                                     color = Accent,
@@ -3103,704 +3662,859 @@ fun App() {
                                     )
                                 }
                             }
+                            // Меню открывается справа от карточки и не закрывает её; если справа нет места, окно само сдвинет его.
                             DropdownMenu(
                                 expanded = contextMenuProfile?.name == profile.name,
-                                onDismissRequest = { contextMenuProfile = null }
+                                onDismissRequest = { contextMenuProfile = null },
+                                offset = DpOffset(
+                                    with(menuDensity) { cardBoxSize.width.toDp() } + 8.dp,
+                                    -with(menuDensity) { cardBoxSize.height.toDp() }
+                                )
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("Моды")) },
-                                    leadingIcon = { Icon(Icons.Default.Extension, contentDescription = null) },
-                                    onClick = {
-                                        modTargetInstance = profile.name
-                                        installedModsStatus = ""
-                                        currentPage = "Установленные моды"
-                                        contextMenuProfile = null
+                                MenuRow(if (profile.pinned) tr("Открепить") else tr("Закрепить"), Icons.Default.PushPin) {
+                                    profiles = profiles.map { if (it.name == profile.name) it.copy(pinned = !it.pinned) else it }
+                                    ProfileStore.save(profiles)
+                                    contextMenuProfile = null
+                                }
+                                MenuRow(tr("Открыть папку"), Icons.Default.Folder) {
+                                    try {
+                                        val folder = LauncherPaths.instanceDir(profile.name)
+                                        folder.mkdirs()
+                                        if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(folder)
+                                    } catch (_: Exception) {
                                     }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Журнал")) },
-                                    leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
-                                    onClick = {
-                                        logInstance = profile.name
-                                        logSourceLabel = ""
-                                        currentPage = "Журнал игры"
-                                        contextMenuProfile = null
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Настройки")) },
-                                    leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                    onClick = {
-                                        settingsTarget = profile
-                                        settingsMemoryText = if (profile.memoryMb > 0) profile.memoryMb.toString() else ""
-                                        settingsJvmArgsText = profile.jvmArgs
-                                        settingsError = null
-                                        contextMenuProfile = null
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Значок…")) },
-                                    leadingIcon = { Icon(Icons.Default.Palette, contentDescription = null) },
-                                    onClick = { iconTarget = profile; contextMenuProfile = null }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Миры и копии")) },
-                                    leadingIcon = { Icon(Icons.Default.Backup, contentDescription = null) },
-                                    onClick = { worldsTarget = profile; contextMenuProfile = null }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Экспорт в .mrpack")) },
-                                    leadingIcon = { Icon(Icons.Default.Upload, contentDescription = null) },
-                                    onClick = { exportTarget = profile; contextMenuProfile = null }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Дублировать")) },
-                                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
-                                    enabled = !packImportBusy && !installing,
-                                    onClick = { duplicateInstance(profile); contextMenuProfile = null }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("Удалить")) },
-                                    leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
-                                    onClick = { deleteTarget = profile; contextMenuProfile = null }
-                                )
+                                    contextMenuProfile = null
+                                }
+                                MenuRow(tr("Моды"), Icons.Default.Extension) {
+                                    modTargetInstance = profile.name
+                                    installedModsStatus = ""
+                                    currentPage = "Установленные моды"
+                                    contextMenuProfile = null
+                                }
+                                MenuRow(tr("Журнал"), Icons.Default.Info) {
+                                    logInstance = profile.name
+                                    logSourceLabel = ""
+                                    currentPage = "Журнал игры"
+                                    contextMenuProfile = null
+                                }
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 3.dp))
+                                MenuRow(tr("Скриншоты"), Icons.Default.Image) { screenshotsTarget = profile; contextMenuProfile = null }
+                                MenuRow(tr("Переименовать"), Icons.Default.Edit, enabled = !installing && !(gameRunning && runningInstance == profile.name)) {
+                                    renameText = profile.name
+                                    renameError = null
+                                    renameTarget = profile
+                                    contextMenuProfile = null
+                                }
+                                MenuRow(tr("Настройки"), Icons.Default.Settings) {
+                                    settingsTarget = profile
+                                    settingsMemoryText = if (profile.memoryMb > 0) profile.memoryMb.toString() else ""
+                                    settingsJvmArgsText = profile.jvmArgs
+                                    settingsError = null
+                                    contextMenuProfile = null
+                                }
+                                MenuRow(tr("Значок…"), Icons.Default.Palette) { iconTarget = profile; contextMenuProfile = null }
+                                MenuRow(tr("Миры и копии"), Icons.Default.Backup) { worldsTarget = profile; contextMenuProfile = null }
+                                MenuRow(tr("Экспорт в .mrpack"), Icons.Default.Upload) { exportTarget = profile; contextMenuProfile = null }
+                                MenuRow(tr("Дублировать"), Icons.Default.ContentCopy, enabled = !packImportBusy && !installing) {
+                                    duplicateInstance(profile); contextMenuProfile = null
+                                }
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 3.dp))
+                                MenuRow(tr("Удалить"), Icons.Default.Delete, danger = true) { deleteTarget = profile; contextMenuProfile = null }
                             }
+                            }
+                        }
+                        // Последняя карточка сетки: быстрый способ создать экземпляр.
+                        if (shownProfiles.isNotEmpty()) {
+                            item(key = "add-card") {
+                                Surface(
+                                    color = Color.Transparent,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.5.dp, Color.White.copy(alpha = 0.18f)),
+                                    modifier = Modifier.fillMaxWidth().height(140.dp).bouncy(1.03f, 0.97f).clip(RoundedCornerShape(12.dp)).clickable {
+                                        newName = "Minecraft $newVersion"
+                                        createError = null
+                                        showCreateDialog = true
+                                    }
+                                ) {
+                                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Surface(
+                                            color = Color.Transparent,
+                                            shape = RoundedCornerShape(14.dp),
+                                            border = androidx.compose.foundation.BorderStroke(1.5.dp, Color.White.copy(alpha = 0.18f)),
+                                            modifier = Modifier.size(48.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Default.Add, contentDescription = null, tint = TextMuted)
+                                            }
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(tr("Создать"), color = TextMuted, fontSize = 13.sp)
+                                    }
+                                }
                             }
                         }
                     }
 
                     Spacer(Modifier.height(16.dp))
+                    // Сообщение об успешной установке: отдельная плашка над панелью, не сдвигает остальной интерфейс.
+                    val toastText = installStatus.takeIf { !installing && it.isNotBlank() && !I18n.isProblem(it) }
+                    var toastShown by remember { mutableStateOf("") }
+                    LaunchedEffect(toastText) { if (toastText != null) toastShown = toastText }
+                    val toastAlpha by animateFloatAsState(if (toastText != null) 1f else 0f, tween(250), label = "toast")
+                    Box(Modifier.fillMaxWidth()) {
                     Surface(color = SurfaceA, shape = RoundedCornerShape(18.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(
-                                Modifier.weight(1f).widthIn(min = 0.dp).padding(vertical = 4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    selectedProfile?.name ?: tr("Нет профиля"),
-                                    color = TextMain,
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    selectedProfile?.let { "Minecraft ${it.version} • ${it.loader}" } ?: "",
-                                    color = Accent,
-                                    fontSize = 13.sp,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                // Раньше статусы запуска и результат установки нигде не показывались,
-                                // и ошибки (нет Java, нет файлов, сбой установки) оставались невидимыми.
-                                val messages = listOfNotNull(
-                                    installStatus.takeIf { !installing && it.isNotBlank() },
-                                    gameStatus.takeIf { !I18n.isKey(it, "Игра не запущена") && it.isNotBlank() }
-                                )
-                                messages.forEach { message ->
-                                    val isProblem = I18n.isProblem(message)
+                                Row(
+                                    Modifier.weight(1f).widthIn(min = 0.dp).padding(vertical = 4.dp, horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                ) {
+                                // Значок выбранного экземпляра слева, текст выровнен по левому краю.
+                                selectedProfile?.let { InstanceIconBadge(it, selected = false, size = 56.dp, iconSize = 30.dp) }
+                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
                                     Text(
-                                        message,
-                                        color = if (isProblem) MaterialTheme.colorScheme.error else TextMuted,
-                                        fontSize = 11.sp,
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                        maxLines = 3,
+                                        selectedProfile?.name ?: tr("Нет профиля"),
+                                        color = TextMain,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                }
-                                if (I18n.startsWithKey(gameStatus, "Ошибка: Minecraft завершился")) {
-                                    TextButton(onClick = {
-                                        logSourceLabel = ""
-                                        currentPage = "Журнал игры"
-                                    }) { Text(tr("Открыть журнал")) }
-                                }
-                            }
-
-                            Column(Modifier.widthIn(min = 0.dp, max = 240.dp).weight(0.85f)) {
-                            Button(
-                                enabled = if (installing) true else (!gameRunning && selectedProfile != null),
-                                onClick = {
-                                    if (installing) {
-                                        installStatus = tr("Отмена загрузки...")
-                                        MinecraftInstaller.requestCancel()
-                                        installJob?.cancel(CancellationException(tr("Установка отменена пользователем")))
-                                    } else {
-                                    val profile = selectedProfile
-
-                                    if (profile != null) {
-                                        installing = true
-                                        installStatus = tr("Подготовка к установке...")
-                                        installFileName = ""
-                                        installProgress = 0f
-                                        installBytesRead = 0L
-                                        installBytesTotal = -1L
-                                        installCompletedFiles = 0
-                                        installTotalFiles = 0
-                                        status = tr("Устанавливаем Minecraft {0}", profile.version)
-
-                                        installJob = scope.launch {
-                                            try {
-                                                MinecraftInstaller.install(
-                                                    profile.version,
-                                                    onStatus = { message -> installStatus = message },
-                                                    onProgress = { fileName, bytesRead, totalBytes, completed, total, overallProgress ->
-                                                        installFileName = fileName
-                                                        installBytesRead = bytesRead
-                                                        installBytesTotal = totalBytes
-                                                        // Concurrent callbacks may arrive out of order; never let the UI counter/progress move backwards.
-                                                        installCompletedFiles = maxOf(installCompletedFiles, completed)
-                                                        installTotalFiles = total
-                                                        installProgress = maxOf(installProgress, overallProgress.coerceIn(0f, 1f))
-                                                    }
-                                                )
-
-                                                if (MinecraftLauncher.supportedLoaders.none { it.equals(profile.loader, ignoreCase = true) }) {
-                                                    error(tr("Загрузчик {0} не поддерживается. Базовые файлы Minecraft скачаны.", profile.loader))
-                                                }
-                                                LoaderInstaller.install(
-                                                    profile.loader,
-                                                    profile.version,
-                                                    javaPath.trim(),
-                                                    // Пока идёт установка загрузчика, не показываем устаревшее «Скачивается: <файл>».
-                                                    onStatus = { message -> installFileName = ""; installStatus = message }
-                                                )
-
-                                                installStatus = if (profile.loader.equals("Vanilla", ignoreCase = true)) {
-                                                    tr("Файлы Minecraft {0} установлены!", profile.version)
-                                                } else {
-                                                    tr("Minecraft {0} + {1} установлены!", profile.version, profile.loader)
-                                                }
-                                                status = tr("Установка завершена")
-                                                gameStatus = tr("Версия {0} готова к запуску", profile.version)
-                                            } catch (e: CancellationException) {
-                                                installStatus = tr("Установка отменена")
-                                                status = tr("Установка отменена")
-                                                throw e
-                                            } catch (e: Exception) {
-                                                installStatus =
-                                                    tr("Ошибка установки: {0}", e.message ?: tr("неизвестная ошибка"))
-                                                status = tr("Ошибка установки")
-                                            } finally {
-                                                installing = false
-                                                installJob = null
-                                            }
-                                        }
-                                    }
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = if (installing) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                                else ButtonDefaults.buttonColors(containerColor = SurfaceB, contentColor = TextMain)
-                            ) {
-                                if (installing) {
-                                    Icon(Icons.Default.Close, contentDescription = null)
-                                    Spacer(Modifier.width(8.dp))
-                                } else {
-                                    Icon(Icons.Default.Download, contentDescription = null)
-                                    Spacer(Modifier.width(8.dp))
-                                }
-
-                                Text(if (installing) tr("Отменить загрузку") else tr("Установить / проверить файлы"), maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
-                            }
-
-                            if (installing) {
-                                Spacer(Modifier.height(10.dp))
-                                LinearProgressIndicator(
-                                    progress = { installProgress },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    trackColor = SurfaceB
-                                )
-                                Spacer(Modifier.height(5.dp))
-                                Text(
-                                    if (installFileName.isNotBlank()) {
-                                        val fileSize = if (installBytesTotal > 0L) "${(installBytesRead / 1024)} / ${(installBytesTotal / 1024)} KB" else "${installBytesRead / 1024} KB"
-                                        tr("Скачивается: {0} ({1})", installFileName, fileSize)
-                                    } else installStatus,
-                                    color = TextMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (installTotalFiles > 0) {
                                     Text(
-                                        tr("Готово: {0} / {1} • {2}%", installCompletedFiles, installTotalFiles, (installProgress * 100).toInt()),
-                                        color = TextMuted,
-                                        fontSize = 11.sp
+                                        selectedProfile?.let {
+                                            val played = if (it.playTimeSec >= 60) " · " + tr("Играл: {0}", PlayTime.format(it.playTimeSec)) else ""
+                                            "${it.version} • ${it.loader}$played"
+                                        } ?: "",
+                                        color = Accent,
+                                        fontSize = 13.sp,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                    // Раньше статусы запуска и результат установки нигде не показывались,
+                                    // и ошибки (нет Java, нет файлов, сбой установки) оставались невидимыми.
+                                    val messages = listOfNotNull(
+                                        installStatus.takeIf { !installing && it.isNotBlank() && I18n.isProblem(it) },
+                                        gameStatus.takeIf { !I18n.isKey(it, "Игра не запущена") && it.isNotBlank() }
+                                    )
+                                    messages.forEach { message ->
+                                        val isProblem = I18n.isProblem(message)
+                                        Text(
+                                            message,
+                                            color = if (isProblem) MaterialTheme.colorScheme.error else TextMuted,
+                                            fontSize = 11.sp,
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (I18n.startsWithKey(gameStatus, "Ошибка: Minecraft завершился")) {
+                                        TextButton(onClick = {
+                                            logSourceLabel = ""
+                                            currentPage = "Журнал игры"
+                                        }) { Text(tr("Открыть журнал")) }
+                                    }
                                 }
-                            }
-
-                            Spacer(Modifier.height(6.dp))
-
-                            if (currentPage == "Экземпляры") {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Box {
-                                        OutlinedButton(
-                                            onClick = { accountMenuExpanded = true },
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                            modifier = Modifier.widthIn(min = 130.dp, max = 190.dp)
-                                        ) {
-                                            Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(offlineUsername.ifBlank { tr("Игрок") }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Icon(Icons.Default.ArrowDropDown, contentDescription = tr("Выбрать аккаунт"))
+                                }
+    
+                                val onInstallClick: () -> Unit = {
+                                        if (installing) {
+                                            installStatus = tr("Отмена загрузки...")
+                                            MinecraftInstaller.requestCancel()
+                                            installJob?.cancel(CancellationException(tr("Установка отменена пользователем")))
+                                        } else {
+                                        val profile = selectedProfile
+    
+                                        if (profile != null) {
+                                            installing = true
+                                            installStatus = tr("Подготовка к установке...")
+                                            installFileName = ""
+                                            installProgress = 0f
+                                            installBytesRead = 0L
+                                            installBytesTotal = -1L
+                                            installCompletedFiles = 0
+                                            installTotalFiles = 0
+                                            status = tr("Устанавливаем Minecraft {0}", profile.version)
+    
+                                            installJob = scope.launch {
+                                                try {
+                                                    MinecraftInstaller.install(
+                                                        profile.version,
+                                                        onStatus = { message -> installStatus = message },
+                                                        onProgress = { fileName, bytesRead, totalBytes, completed, total, overallProgress ->
+                                                            installFileName = fileName
+                                                            installBytesRead = bytesRead
+                                                            installBytesTotal = totalBytes
+                                                            // Concurrent callbacks may arrive out of order; never let the UI counter/progress move backwards.
+                                                            installCompletedFiles = maxOf(installCompletedFiles, completed)
+                                                            installTotalFiles = total
+                                                            installProgress = maxOf(installProgress, overallProgress.coerceIn(0f, 1f))
+                                                        }
+                                                    )
+    
+                                                    if (MinecraftLauncher.supportedLoaders.none { it.equals(profile.loader, ignoreCase = true) }) {
+                                                        error(tr("Загрузчик {0} не поддерживается. Базовые файлы Minecraft скачаны.", profile.loader))
+                                                    }
+                                                    LoaderInstaller.install(
+                                                        profile.loader,
+                                                        profile.version,
+                                                        javaPath.trim(),
+                                                        // Пока идёт установка загрузчика, не показываем устаревшее «Скачивается: <файл>».
+                                                        onStatus = { message -> installFileName = ""; installStatus = message }
+                                                    )
+    
+                                                    installStatus = if (profile.loader.equals("Vanilla", ignoreCase = true)) {
+                                                        tr("Файлы Minecraft {0} установлены!", profile.version)
+                                                    } else {
+                                                        tr("Minecraft {0} + {1} установлены!", profile.version, profile.loader)
+                                                    }
+                                                    status = tr("Установка завершена")
+                                                    gameStatus = tr("Версия {0} готова к запуску", profile.version)
+                                                } catch (e: CancellationException) {
+                                                    installStatus = tr("Установка отменена")
+                                                    status = tr("Установка отменена")
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    installStatus =
+                                                        tr("Ошибка установки: {0}", e.message ?: tr("неизвестная ошибка"))
+                                                    status = tr("Ошибка установки")
+                                                } finally {
+                                                    installing = false
+                                                    installJob = null
+                                                }
+                                            }
                                         }
-                                        DropdownMenu(
-                                            expanded = accountMenuExpanded,
-                                            onDismissRequest = { accountMenuExpanded = false }
-                                        ) {
-                                            offlineAccounts.forEach { account ->
+                                        }
+                                    }
+                                // Правая часть панели (аккаунт, установка, «Играть») не сжимается вместе с окном: уступает место название экземпляра слева.
+                                Column(Modifier.widthIn(min = 340.dp, max = 440.dp)) {
+                                Spacer(Modifier.height(6.dp))
+    
+                                if (animPage == "Экземпляры") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        // Лицо скина: клик открывает окно скина для выбранного аккаунта.
+                                        Box(Modifier.size(42.dp).bouncy(1.1f, 0.92f)) {
+                                            Surface(
+                                                color = SurfaceB,
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.13f)),
+                                                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).clickable { skinDialogOpen = true }
+                                            ) {
+                                                SkinFace(offlineUsername.trim(), skinRevision, Modifier.fillMaxSize().padding(3.dp))
+                                            }
+                                            Box(
+                                                Modifier.align(Alignment.BottomEnd).size(16.dp).background(Accent, RoundedCornerShape(50)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(Icons.Default.Edit, contentDescription = null, tint = Color(0xFF10201C), modifier = Modifier.size(10.dp))
+                                            }
+                                        }
+                                        Box {
+                                            OutlinedButton(
+                                                onClick = { accountMenuExpanded = true },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                modifier = Modifier.widthIn(min = 110.dp, max = 160.dp).bouncy(1.03f, 0.96f)
+                                            ) {
+                                                Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(offlineUsername.ifBlank { tr("Игрок") }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Icon(Icons.Default.ArrowDropDown, contentDescription = tr("Выбрать аккаунт"))
+                                            }
+                                            DropdownMenu(
+                                                expanded = accountMenuExpanded,
+                                                onDismissRequest = { accountMenuExpanded = false }
+                                            ) {
+                                                offlineAccounts.forEach { account ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(account) },
+                                                        leadingIcon = { Icon(Icons.Default.AccountCircle, contentDescription = null) },
+                                                        trailingIcon = if (account == offlineUsername) ({ Icon(Icons.Default.Check, contentDescription = null, tint = Accent) }) else null,
+                                                        onClick = {
+                                                            offlineUsername = account
+                                                            OfflineAccountPreferences.saveUsername(account)
+                                                            offlineAccounts = OfflineAccountPreferences.loadAccounts()
+                                                            accountMenuExpanded = false
+                                                            accountStatus = tr("Аккаунт {0} выбран", account)
+                                                        }
+                                                    )
+                                                }
+                                                HorizontalDivider()
                                                 DropdownMenuItem(
-                                                    text = { Text(account) },
-                                                    leadingIcon = { Icon(Icons.Default.AccountCircle, contentDescription = null) },
-                                                    trailingIcon = if (account == offlineUsername) ({ Icon(Icons.Default.Check, contentDescription = null, tint = Accent) }) else null,
+                                                    text = { Text(tr("Добавить аккаунт…")) },
+                                                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
                                                     onClick = {
-                                                        offlineUsername = account
-                                                        OfflineAccountPreferences.saveUsername(account)
-                                                        offlineAccounts = OfflineAccountPreferences.loadAccounts()
                                                         accountMenuExpanded = false
-                                                        accountStatus = tr("Аккаунт {0} выбран", account)
+                                                        newOfflineUsername = ""
+                                                        showAddOfflineAccountDialog = true
                                                     }
                                                 )
                                             }
-                                            HorizontalDivider()
-                                            DropdownMenuItem(
-                                                text = { Text(tr("Добавить аккаунт…")) },
-                                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                                                onClick = {
-                                                    accountMenuExpanded = false
-                                                    newOfflineUsername = ""
-                                                    showAddOfflineAccountDialog = true
-                                                }
+                                        }
+                                        // Журнал игры: круглая кнопка слева от кнопки установки, того же размера и цвета, что «Играть».
+                                        Box(
+                                            Modifier
+                                                .size(48.dp)
+                                                .bouncy(1.08f, 0.9f)
+                                                .background(Accent, RoundedCornerShape(24.dp))
+                                                .clip(RoundedCornerShape(24.dp))
+                                                .clickable {
+                                                    selectedProfile?.let { logInstance = it.name }
+                                                    currentPage = "Журнал игры"
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Info,
+                                                contentDescription = tr("Журнал игры"),
+                                                tint = if (Accent.luminance() > 0.45f) Color(0xFF10201C) else Color.White
                                             )
                                         }
-                                    }
-                                    val runningProcess = gameProcess
-                                    if (runningProcess != null) {
-                                        Button(
-                                            onClick = {
-                                                gameStopRequested = true
-                                                gameStatus = tr("Закрываем Minecraft…")
-                                                runningProcess.destroy()
-                                                // Если игра не закрылась за 5 секунд, завершаем принудительно.
-                                                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                                    if (!runningProcess.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                                                        runningProcess.destroyForcibly()
-                                                    }
+                                        // Круглая кнопка установки и проверки файлов (по высоте как «Играть», стоит перед ней). Во время загрузки вокруг неё заполняется кольцо,
+                                        // а сама кнопка превращается в «Отменить».
+                                        val ringProgress by animateFloatAsState(installProgress, tween(250), label = "installRing")
+                                        Box(Modifier.size(48.dp).bouncy(1.08f, 0.9f), contentAlignment = Alignment.Center) {
+                                            if (installing) {
+                                                if (installProgress > 0f) {
+                                                    CircularProgressIndicator(
+                                                        progress = { ringProgress },
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        strokeWidth = 3.dp,
+                                                        color = Accent,
+                                                        trackColor = SurfaceB
+                                                    )
+                                                } else {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        strokeWidth = 3.dp,
+                                                        color = Accent,
+                                                        trackColor = SurfaceB
+                                                    )
                                                 }
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                            modifier = Modifier.weight(1f).height(48.dp)
-                                        ) {
-                                            Icon(Icons.Default.Close, contentDescription = null)
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(tr("Закрыть Minecraft"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    } else {
-                                    Button(
-                                    enabled = !installing && !gameRunning && selectedProfile != null,
-                                    onClick = {
-                                        startGame(selectedProfile)
-                                    },
-                                    modifier = Modifier.weight(1f).height(48.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.PlayArrow,
-                                        contentDescription = null
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(if (gameRunning) tr("Запуск…") else tr("Играть"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    }
-                                }
-
-                            }
-
-                            Spacer(Modifier.height(4.dp))
-                            }
-                        }
-
-                        if (showAddOfflineAccountDialog) {
-                            AlertDialog(
-                                onDismissRequest = { showAddOfflineAccountDialog = false },
-                                title = { Text(tr("Добавить офлайн-аккаунт")) },
-                                text = {
-                                    Column {
-                                        Text(tr("Укажи игровой ник (3–16 символов: латиница, цифры и _)."), color = TextMuted)
-                                        Spacer(Modifier.height(10.dp))
-                                        OutlinedTextField(
-                                            value = newOfflineUsername,
-                                            onValueChange = { newOfflineUsername = it; accountStatus = "" },
-                                            label = { Text(tr("Ник игрока")) },
-                                            singleLine = true,
-                                            isError = newOfflineUsername.isNotBlank() && OfflineAccountPreferences.validateUsername(newOfflineUsername) != null
-                                        )
-                                        if (accountStatus.isNotBlank()) {
-                                            Spacer(Modifier.height(6.dp))
-                                            Text(accountStatus, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                                        }
-                                    }
-                                },
-                                confirmButton = {
-                                    TextButton(onClick = {
-                                        val name = newOfflineUsername.trim()
-                                        val problem = OfflineAccountPreferences.validateUsername(name)
-                                        when {
-                                            problem != null -> accountStatus = problem
-                                            offlineAccounts.any { it.equals(name, ignoreCase = true) } -> accountStatus = tr("Такой аккаунт уже добавлен")
-                                            else -> {
-                                                OfflineAccountPreferences.saveUsername(name)
-                                                offlineUsername = name
-                                                offlineAccounts = OfflineAccountPreferences.loadAccounts()
-                                                accountStatus = tr("Аккаунт {0} добавлен", name)
-                                                showAddOfflineAccountDialog = false
                                             }
-                                        }
-                                    }) { Text(tr("Добавить")) }
-                                },
-                                dismissButton = {
-                                    TextButton(onClick = { showAddOfflineAccountDialog = false }) { Text(tr("Отмена")) }
-                                }
-                            )
-                        }
-
-                        iconTarget?.let { target ->
-                            IconPickerDialog(
-                                profile = target,
-                                onDismiss = { iconTarget = null },
-                                onSave = { updated ->
-                                    profiles = profiles.map { if (it.name == updated.name) updated else it }
-                                    ProfileStore.save(profiles)
-                                    iconTarget = null
-                                }
-                            )
-                        }
-                        worldsTarget?.let { target ->
-                            WorldsDialog(target, running = gameRunning && runningInstance == target.name, onDismiss = { worldsTarget = null })
-                        }
-                        exportTarget?.let { target ->
-                            ExportPackDialog(target, onDismiss = { exportTarget = null })
-                        }
-
-                        if (settingsTarget != null) {
-                            AlertDialog(
-                                onDismissRequest = { settingsTarget = null },
-                                title = { Text(tr("Настройки экземпляра")) },
-                                text = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Text(
-                                            "${settingsTarget?.name ?: ""} • ${settingsTarget?.version ?: ""} • ${settingsTarget?.loader ?: ""}",
-                                            color = TextMuted,
-                                            fontSize = 12.sp
-                                        )
-                                        OutlinedTextField(
-                                            value = settingsMemoryText,
-                                            onValueChange = { settingsMemoryText = it; settingsError = null },
-                                            label = { Text(tr("Память, МБ (пусто — как в общих настройках)")) },
-                                            placeholder = { Text(tr("Например 4096")) },
-                                            singleLine = true,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        Text(
-                                            tr("Сейчас игра получит {0} МБ.", GameMemory.effectiveMb(GameMemory.parse(settingsMemoryText), settingsTarget?.loader ?: "Vanilla")),
-                                            color = TextMuted,
-                                            fontSize = 11.sp
-                                        )
-                                        OutlinedTextField(
-                                            value = settingsJvmArgsText,
-                                            onValueChange = { settingsJvmArgsText = it; settingsError = null },
-                                            label = { Text(tr("Дополнительные JVM-аргументы")) },
-                                            placeholder = { Text("-XX:+UseG1GC") },
-                                            singleLine = true,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        Text(
-                                            tr("Они добавляются к общим аргументам из настроек лаунчера. Собственный -Xmx переопределяет поле памяти."),
-                                            color = TextMuted,
-                                            fontSize = 11.sp
-                                        )
-                                        settingsError?.let {
-                                            Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                                        }
-                                    }
-                                },
-                                confirmButton = {
-                                    TextButton(onClick = {
-                                        val target = settingsTarget
-                                        if (target != null) {
-                                            val problem = GameMemory.validate(settingsMemoryText) ?: JvmArgs.validate(settingsJvmArgsText)
-                                            if (problem != null) {
-                                                settingsError = problem
-                                            } else {
-                                                profiles = profiles.map {
-                                                    if (it.name == target.name) {
-                                                        it.copy(
-                                                            memoryMb = GameMemory.parse(settingsMemoryText),
-                                                            jvmArgs = settingsJvmArgsText.trim()
-                                                        )
-                                                    } else it
-                                                }
-                                                ProfileStore.save(profiles)
-                                                settingsTarget = null
-                                            }
-                                        }
-                                    }) { Text(tr("Сохранить")) }
-                                },
-                                dismissButton = { TextButton(onClick = { settingsTarget = null }) { Text(tr("Отмена")) } }
-                            )
-                        }
-
-                        if (deleteTarget != null) {
-                            AlertDialog(
-                                onDismissRequest = { deleteTarget = null },
-                                title = { Text(tr("Удалить экземпляр?")) },
-                                text = { Text(tr("{0} — {1}", deleteTarget?.name ?: "", tr("Экземпляр будет удалён из списка."))) },
-                                confirmButton = {
-                                    TextButton(onClick = {
-                                        val target = deleteTarget
-                                        if (target != null) {
-                                            profiles = profiles.filterNot { it.name == target.name }
-                                            ProfileStore.save(profiles)
-                                            if (selectedName == target.name) selectedName = profiles.firstOrNull()?.name.orEmpty()
-                                            if (modTargetInstance == target.name) modTargetInstance = profiles.firstOrNull()?.name.orEmpty()
-                                            if (logInstance == target.name) logInstance = profiles.firstOrNull()?.name.orEmpty()
-                                        }
-                                        deleteTarget = null
-                                    }) { Text(tr("Удалить")) }
-                                },
-                                dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(tr("Отмена")) } }
-                            )
-                        }
-
-                        if (showCreateDialog) {
-                            AlertDialog(
-                                onDismissRequest = {
-                                    showCreateDialog = false
-                                },
-                                title = {
-                                    Text(tr("Создать экземпляр"))
-                                },
-                                text = {
-                                    val visibleVersions = versions.filter { version ->
-                                        version.type == "release" ||
-                                            (showSnapshots && version.type == "snapshot") ||
-                                            (showAlphaBeta && version.type in setOf("old_alpha", "old_beta"))
-                                    }
-                                    // Окно длинное: на небольшом экране содержимое прокручивается, а кнопки остаются на месте.
-                                    Column(
-                                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        ExposedDropdownMenuBox(
-                                            expanded = versionMenuExpanded,
-                                            onExpandedChange = { versionMenuExpanded = it }
-                                        ) {
-                                            OutlinedTextField(
-                                                value = newVersion,
-                                                onValueChange = {},
-                                                readOnly = true,
-                                                label = { Text(tr("Версия Minecraft")) },
-                                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = versionMenuExpanded) },
-                                                modifier = Modifier.menuAnchor().fillMaxWidth(),
-                                                singleLine = true
-                                            )
-                                            ExposedDropdownMenu(
-                                                expanded = versionMenuExpanded,
-                                                onDismissRequest = { versionMenuExpanded = false }
+                                            Surface(
+                                                color = SurfaceB,
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier.size(52.dp).bouncy(1.08f, 0.9f).clip(RoundedCornerShape(50)).clickable(
+                                                    enabled = if (installing) true else (!gameRunning && selectedProfile != null),
+                                                    onClick = onInstallClick
+                                                )
                                             ) {
-                                                visibleVersions.forEach { version ->
-                                                    DropdownMenuItem(
-                                                        text = {
-                                                            Column {
-                                                                Text(version.id)
-                                                                Text(
-                                                                    when (version.type) {
-                                                                        "snapshot" -> tr("Снапшот")
-                                                                        "old_alpha" -> tr("Альфа")
-                                                                        "old_beta" -> tr("Бета")
-                                                                        else -> tr("Релиз")
-                                                                    },
-                                                                    fontSize = 11.sp,
-                                                                    color = TextMuted
-                                                                )
-                                                            }
-                                                        },
-                                                        onClick = {
-                                                            newVersion = version.id
-                                                            newName = "Minecraft ${version.id}"
-                                                            versionMenuExpanded = false
-                                                        }
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        if (installing) Icons.Default.Close else Icons.Default.Download,
+                                                        contentDescription = if (installing) tr("Отменить загрузку") else tr("Установить / проверить файлы"),
+                                                        tint = TextMain,
+                                                        modifier = Modifier.size(26.dp)
                                                     )
                                                 }
                                             }
                                         }
-                                        Text(tr("Загрузчик модов"), color = TextMain, fontWeight = FontWeight.SemiBold)
-                                        val loaderOptions = listOf(
-                                            Triple("Vanilla", "minecraft.net", Color(0xFF8C98A8)),
-                                            Triple("Fabric", "fabricmc.net", Color(0xFFE8B84A)),
-                                            Triple("Forge", "files.minecraftforge.net", Color(0xFF8B70E8)),
-                                            Triple("Quilt", "quiltmc.org", Color(0xFFE58BB8)),
-                                            Triple("NeoForge", "neoforged.net", Color(0xFF72B7E5))
-                                        )
-                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            loaderOptions.chunked(2).forEach { rowOptions ->
-                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    rowOptions.forEach { option ->
-                                                        val selected = newLoader == option.first
-                                                        Surface(
-                                                            modifier = Modifier.weight(1f).clickable {
-                                                                newLoader = option.first
-                                                                if (option.first != "Vanilla") installOptiFine = false
-                                                            },
-                                                            shape = RoundedCornerShape(12.dp),
-                                                            color = if (selected) Accent.copy(alpha = 0.18f) else SurfaceB,
-                                                            border = androidx.compose.foundation.BorderStroke(
-                                                                if (selected) 1.5.dp else 1.dp,
-                                                                if (selected) Accent else SurfaceB
-                                                            )
-                                                        ) {
-                                                            Row(
-                                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                            ) {
-                                                                LoaderLogo(option.second, option.first, option.third, 30.dp)
-                                                                Text(option.first, color = TextMain, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
-                                                            }
+                                        val runningProcess = gameProcess
+                                        if (runningProcess != null) {
+                                            Button(
+                                                onClick = {
+                                                    gameStopRequested = true
+                                                    gameStatus = tr("Закрываем Minecraft…")
+                                                    runningProcess.destroy()
+                                                    // Если игра не закрылась за 5 секунд, завершаем принудительно.
+                                                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                                        if (!runningProcess.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                                                            runningProcess.destroyForcibly()
                                                         }
                                                     }
-                                                    if (rowOptions.size == 1) Spacer(Modifier.weight(1f))
-                                                }
-                                            }
-                                        }
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = SurfaceB,
-                                            modifier = Modifier.fillMaxWidth().clickable {
-                                                installOptiFine = !installOptiFine
-                                                if (installOptiFine) newLoader = "Vanilla"
-                                            }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                                modifier = Modifier.weight(1f).height(48.dp).bouncy(1.03f, 0.95f)
                                             ) {
-                                                LoaderLogo("optifine.net", "OptiFine", Color(0xFF4D8C58), 34.dp)
-                                                Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                                                    Text("OptiFine", color = TextMain, fontWeight = FontWeight.Medium)
-                                                    Text(tr("оптимизация графики и шейдеры"), color = TextMuted, fontSize = 11.sp)
-                                                }
-                                                Checkbox(checked = installOptiFine, onCheckedChange = {
-                                                    installOptiFine = it
-                                                    if (it) newLoader = "Vanilla"
-                                                })
+                                                Icon(Icons.Default.Close, contentDescription = null)
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(tr("Закрыть Minecraft"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                                             }
-                                        }
-                                        Text(
-                                            tr("Выбор загрузчика будет установлен после создания экземпляра. OptiFine поддерживается только для совместимых версий Minecraft."),
-                                            color = TextMuted,
-                                            fontSize = 11.sp
-                                        )
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Checkbox(checked = showSnapshots, onCheckedChange = { showSnapshots = it })
-                                            Text(tr("Показывать снапшоты"), color = TextMain, fontSize = 13.sp)
-                                        }
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Checkbox(checked = showAlphaBeta, onCheckedChange = { showAlphaBeta = it })
-                                            Text(tr("Показывать альфа- и бета-версии"), color = TextMain, fontSize = 13.sp)
-                                        }
-                                        OutlinedTextField(
-                                            value = newName,
-                                            onValueChange = { newName = it; createError = null },
-                                            label = { Text(tr("Название экземпляра")) },
-                                            singleLine = true,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        Text(
-                                            tr("Название автоматически подставляется по выбранной версии, его можно изменить."),
-                                            color = TextMuted,
-                                            fontSize = 11.sp
-                                        )
-                                        createError?.let {
-                                            Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                                        }
-                                        HorizontalDivider()
-                                        Text(
-                                            tr("Уже есть готовая сборка с Modrinth? Импортируй её файлом .mrpack."),
-                                            color = TextMuted,
-                                            fontSize = 11.sp
-                                        )
-                                        OutlinedButton(
-                                            onClick = {
-                                                showCreateDialog = false
-                                                importPack()
-                                            },
-                                            enabled = !packImportBusy && !installing,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Icon(Icons.Default.Download, contentDescription = null)
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(tr("Импорт сборки .mrpack…"))
-                                        }
-                                    }
-                                },
-                                confirmButton = {
-                                    TextButton(
+                                        } else {
+                                        Button(
+                                        enabled = !installing && !gameRunning && selectedProfile != null,
                                         onClick = {
-                                            val version = newVersion.trim()
-                                            val name = newName.trim().ifBlank { "Minecraft $version" }
-
-                                            if (version.isEmpty()) {
-                                                createError = tr("Выбери версию Minecraft")
-                                            } else if (profiles.any {
-                                                    it.name.equals(name, ignoreCase = true) ||
-                                                        LauncherPaths.instanceDirName(it.name).equals(LauncherPaths.instanceDirName(name), ignoreCase = true)
-                                                }) {
-                                                createError = tr("Экземпляр с таким названием уже существует")
-                                            } else {
-                                                val savedLoader = if (installOptiFine) "OptiFine" else newLoader
-                                                val created = Instance(name, version, savedLoader)
-                                                profiles = profiles + created
-                                                selectedName = created.name
-                                                if (modTargetInstance.isBlank()) modTargetInstance = created.name
-                                                if (logInstance.isBlank()) logInstance = created.name
-                                                ProfileStore.save(profiles)
-                                                status = tr("Профиль сохранён")
-                                                newName = ""
-                                                newLoader = "Vanilla"
-                                                installOptiFine = false
-                                                createError = null
-                                                showCreateDialog = false
-                                            }
-                                        }
+                                            startGame(selectedProfile)
+                                        },
+                                        modifier = Modifier.weight(1f).height(48.dp).bouncy(1.03f, 0.95f)
                                     ) {
-                                        Text(tr("Создать"))
-                                    }
-                                },
-                                dismissButton = {
-                                    TextButton(
-                                        onClick = {
-                                            showCreateDialog = false
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = null
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (gameRunning) tr("Запуск…") else tr("Играть"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                                         }
-                                    ) {
-                                        Text(tr("Отмена"))
+                                        }
                                     }
+    
                                 }
-                            )
+    
+                                Spacer(Modifier.height(4.dp))
+                                }
+                            }
+    
+                            if (showAddOfflineAccountDialog) {
+                                val dialogAnim = rememberDialogAnim()
+                                AlertDialog(
+                                    modifier = Modifier.dialogPop(dialogAnim),
+                                    onDismissRequest = { dialogAnim.close { showAddOfflineAccountDialog = false } },
+                                    title = { Text(tr("Добавить офлайн-аккаунт")) },
+                                    text = {
+                                        Column {
+                                            Text(tr("Укажи игровой ник (3–16 символов: латиница, цифры и _)."), color = TextMuted)
+                                            Spacer(Modifier.height(10.dp))
+                                            OutlinedTextField(
+                                                value = newOfflineUsername,
+                                                onValueChange = { newOfflineUsername = it; accountStatus = "" },
+                                                label = { Text(tr("Ник игрока")) },
+                                                singleLine = true,
+                                                isError = newOfflineUsername.isNotBlank() && OfflineAccountPreferences.validateUsername(newOfflineUsername) != null
+                                            )
+                                            if (accountStatus.isNotBlank()) {
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(accountStatus, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(onClick = {
+                                            val name = newOfflineUsername.trim()
+                                            val problem = OfflineAccountPreferences.validateUsername(name)
+                                            when {
+                                                problem != null -> accountStatus = problem
+                                                offlineAccounts.any { it.equals(name, ignoreCase = true) } -> accountStatus = tr("Такой аккаунт уже добавлен")
+                                                else -> {
+                                                    OfflineAccountPreferences.saveUsername(name)
+                                                    offlineUsername = name
+                                                    offlineAccounts = OfflineAccountPreferences.loadAccounts()
+                                                    accountStatus = tr("Аккаунт {0} добавлен", name)
+                                                    dialogAnim.close { showAddOfflineAccountDialog = false }
+                                                }
+                                            }
+                                        }) { Text(tr("Добавить")) }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { dialogAnim.close { showAddOfflineAccountDialog = false } }) { Text(tr("Отмена")) }
+                                    }
+                                )
+                            }
+    
+                            if (skinDialogOpen) {
+                                SkinDialog(
+                                    nick = offlineUsername.trim(),
+                                    instances = profiles,
+                                    onChanged = { skinRevision++ },
+                                    onDismiss = { skinDialogOpen = false }
+                                )
+                            }
+                            renameTarget?.let { target ->
+                                val renameProblem = renameError
+                                val dialogAnim = rememberDialogAnim()
+                                AlertDialog(
+                                    modifier = Modifier.dialogPop(dialogAnim),
+                                    onDismissRequest = { if (!renameBusy) dialogAnim.close { renameTarget = null } },
+                                    title = { Text(tr("Переименовать экземпляр")) },
+                                    text = {
+                                        Column {
+                                            OutlinedTextField(
+                                                value = renameText,
+                                                onValueChange = { renameText = it; renameError = null },
+                                                singleLine = true,
+                                                enabled = !renameBusy,
+                                                label = { Text(tr("Название")) },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            if (renameProblem != null) {
+                                                Text(renameProblem, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(enabled = !renameBusy && renameText.isNotBlank(), onClick = { renameInstance(target) }) { Text(tr("Переименовать")) }
+                                    },
+                                    dismissButton = {
+                                        TextButton(enabled = !renameBusy, onClick = { dialogAnim.close { renameTarget = null } }) { Text(tr("Отмена")) }
+                                    }
+                                )
+                            }
+                            iconTarget?.let { target ->
+                                IconPickerDialog(
+                                    profile = target,
+                                    onDismiss = { iconTarget = null },
+                                    onSave = { updated ->
+                                        profiles = profiles.map { if (it.name == updated.name) updated else it }
+                                        ProfileStore.save(profiles)
+                                        iconTarget = null
+                                    }
+                                )
+                            }
+                            screenshotsTarget?.let { target ->
+                                ScreenshotsDialog(target, onDismiss = { screenshotsTarget = null })
+                            }
+                            worldsTarget?.let { target ->
+                                WorldsDialog(target, running = gameRunning && runningInstance == target.name, onDismiss = { worldsTarget = null })
+                            }
+                            exportTarget?.let { target ->
+                                ExportPackDialog(target, onDismiss = { exportTarget = null })
+                            }
+    
+                            if (settingsTarget != null) {
+                                val dialogAnim = rememberDialogAnim()
+                                AlertDialog(
+                                    modifier = Modifier.dialogPop(dialogAnim),
+                                    onDismissRequest = { dialogAnim.close { settingsTarget = null } },
+                                    title = { Text(tr("Настройки экземпляра")) },
+                                    text = {
+                                        // Прокрутка нужна: с блоком «На диске» окно может не поместиться при крупном масштабе.
+                                        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text(
+                                                "${settingsTarget?.name ?: ""} • ${settingsTarget?.version ?: ""} • ${settingsTarget?.loader ?: ""}",
+                                                color = TextMuted,
+                                                fontSize = 12.sp
+                                            )
+                                            OutlinedTextField(
+                                                value = settingsMemoryText,
+                                                onValueChange = { settingsMemoryText = it; settingsError = null },
+                                                label = { Text(tr("Память, МБ (пусто — как в общих настройках)")) },
+                                                placeholder = { Text(tr("Например 4096")) },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                tr("Сейчас игра получит {0} МБ.", GameMemory.effectiveMb(GameMemory.parse(settingsMemoryText), settingsTarget?.loader ?: "Vanilla")),
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            OutlinedTextField(
+                                                value = settingsJvmArgsText,
+                                                onValueChange = { settingsJvmArgsText = it; settingsError = null },
+                                                label = { Text(tr("Дополнительные JVM-аргументы")) },
+                                                placeholder = { Text("-XX:+UseG1GC") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                tr("Они добавляются к общим аргументам из настроек лаунчера. Собственный -Xmx переопределяет поле памяти."),
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            settingsError?.let {
+                                                Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                            }
+                                            val storageTarget = settingsTarget
+                                            if (storageTarget != null) {
+                                                Spacer(Modifier.height(4.dp))
+                                                InstanceStorageSection(storageTarget, gameRunning && runningInstance == storageTarget.name, TextMuted, TextMain)
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(onClick = {
+                                            val target = settingsTarget
+                                            if (target != null) {
+                                                val problem = GameMemory.validate(settingsMemoryText) ?: JvmArgs.validate(settingsJvmArgsText)
+                                                if (problem != null) {
+                                                    settingsError = problem
+                                                } else {
+                                                    profiles = profiles.map {
+                                                        if (it.name == target.name) {
+                                                            it.copy(
+                                                                memoryMb = GameMemory.parse(settingsMemoryText),
+                                                                jvmArgs = settingsJvmArgsText.trim()
+                                                            )
+                                                        } else it
+                                                    }
+                                                    ProfileStore.save(profiles)
+                                                    dialogAnim.close { settingsTarget = null }
+                                                }
+                                            }
+                                        }) { Text(tr("Сохранить")) }
+                                    },
+                                    dismissButton = { TextButton(onClick = { dialogAnim.close { settingsTarget = null } }) { Text(tr("Отмена")) } }
+                                )
+                            }
+    
+                            if (deleteTarget != null) {
+                                val dialogAnim = rememberDialogAnim()
+                                AlertDialog(
+                                    modifier = Modifier.dialogPop(dialogAnim),
+                                    onDismissRequest = { dialogAnim.close { deleteTarget = null } },
+                                    title = { Text(tr("Удалить экземпляр?")) },
+                                    text = { Text(tr("{0} — {1}", deleteTarget?.name ?: "", tr("Экземпляр будет удалён из списка."))) },
+                                    confirmButton = {
+                                        TextButton(onClick = {
+                                            val target = deleteTarget
+                                            if (target != null) {
+                                                profiles = profiles.filterNot { it.name == target.name }
+                                                ProfileStore.save(profiles)
+                                                if (selectedName == target.name) selectedName = profiles.firstOrNull()?.name.orEmpty()
+                                                if (modTargetInstance == target.name) modTargetInstance = profiles.firstOrNull()?.name.orEmpty()
+                                                if (logInstance == target.name) logInstance = profiles.firstOrNull()?.name.orEmpty()
+                                            }
+                                            dialogAnim.close { deleteTarget = null }
+                                        }) { Text(tr("Удалить")) }
+                                    },
+                                    dismissButton = { TextButton(onClick = { dialogAnim.close { deleteTarget = null } }) { Text(tr("Отмена")) } }
+                                )
+                            }
+    
+                            if (showCreateDialog) {
+                                val dialogAnim = rememberDialogAnim()
+                                AlertDialog(
+                                    modifier = Modifier.dialogPop(dialogAnim),
+                                    onDismissRequest = {
+                                        dialogAnim.close { showCreateDialog = false }
+                                    },
+                                    title = {
+                                        Text(tr("Создать экземпляр"))
+                                    },
+                                    text = {
+                                        val visibleVersions = versions.filter { version ->
+                                            version.type == "release" ||
+                                                (showSnapshots && version.type == "snapshot") ||
+                                                (showAlphaBeta && version.type in setOf("old_alpha", "old_beta"))
+                                        }
+                                        // Окно длинное: на небольшом экране содержимое прокручивается, а кнопки остаются на месте.
+                                        Column(
+                                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            ExposedDropdownMenuBox(
+                                                expanded = versionMenuExpanded,
+                                                onExpandedChange = { versionMenuExpanded = it }
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = newVersion,
+                                                    onValueChange = {},
+                                                    readOnly = true,
+                                                    label = { Text(tr("Версия Minecraft")) },
+                                                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = versionMenuExpanded) },
+                                                    modifier = Modifier.menuAnchor().fillMaxWidth(),
+                                                    singleLine = true
+                                                )
+                                                ExposedDropdownMenu(
+                                                    expanded = versionMenuExpanded,
+                                                    onDismissRequest = { versionMenuExpanded = false }
+                                                ) {
+                                                    visibleVersions.forEach { version ->
+                                                        DropdownMenuItem(
+                                                            text = {
+                                                                Column {
+                                                                    Text(version.id)
+                                                                    Text(
+                                                                        when (version.type) {
+                                                                            "snapshot" -> tr("Снапшот")
+                                                                            "old_alpha" -> tr("Альфа")
+                                                                            "old_beta" -> tr("Бета")
+                                                                            else -> tr("Релиз")
+                                                                        },
+                                                                        fontSize = 11.sp,
+                                                                        color = TextMuted
+                                                                    )
+                                                                }
+                                                            },
+                                                            onClick = {
+                                                                newVersion = version.id
+                                                                newName = "Minecraft ${version.id}"
+                                                                versionMenuExpanded = false
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(tr("Загрузчик модов"), color = TextMain, fontWeight = FontWeight.SemiBold)
+                                            val loaderOptions = listOf(
+                                                Triple("Vanilla", "minecraft.net", Color(0xFF8C98A8)),
+                                                Triple("Fabric", "fabricmc.net", Color(0xFFE8B84A)),
+                                                Triple("Forge", "files.minecraftforge.net", Color(0xFF8B70E8)),
+                                                Triple("Quilt", "quiltmc.org", Color(0xFFE58BB8)),
+                                                Triple("NeoForge", "neoforged.net", Color(0xFF72B7E5))
+                                            )
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                loaderOptions.chunked(2).forEach { rowOptions ->
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        rowOptions.forEach { option ->
+                                                            val selected = newLoader == option.first
+                                                            Surface(
+                                                                modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                                                                    newLoader = option.first
+                                                                    if (option.first != "Vanilla") installOptiFine = false
+                                                                },
+                                                                shape = RoundedCornerShape(12.dp),
+                                                                color = if (selected) Accent.copy(alpha = 0.18f) else SurfaceB,
+                                                                border = androidx.compose.foundation.BorderStroke(
+                                                                    if (selected) 1.5.dp else 1.dp,
+                                                                    if (selected) Accent else SurfaceB
+                                                                )
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                                ) {
+                                                                    LoaderLogo(option.second, option.first, option.third, 30.dp)
+                                                                    Text(option.first, color = TextMain, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                                                }
+                                                            }
+                                                        }
+                                                        if (rowOptions.size == 1) Spacer(Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = SurfaceB,
+                                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
+                                                    installOptiFine = !installOptiFine
+                                                    if (installOptiFine) newLoader = "Vanilla"
+                                                }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    LoaderLogo("optifine.net", "OptiFine", Color(0xFF4D8C58), 34.dp)
+                                                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                                                        Text("OptiFine", color = TextMain, fontWeight = FontWeight.Medium)
+                                                        Text(tr("оптимизация графики и шейдеры"), color = TextMuted, fontSize = 11.sp)
+                                                    }
+                                                    Checkbox(checked = installOptiFine, onCheckedChange = {
+                                                        installOptiFine = it
+                                                        if (it) newLoader = "Vanilla"
+                                                    })
+                                                }
+                                            }
+                                            Text(
+                                                tr("Выбор загрузчика будет установлен после создания экземпляра. OptiFine поддерживается только для совместимых версий Minecraft."),
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Checkbox(checked = showSnapshots, onCheckedChange = { showSnapshots = it })
+                                                Text(tr("Показывать снапшоты"), color = TextMain, fontSize = 13.sp)
+                                            }
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Checkbox(checked = showAlphaBeta, onCheckedChange = { showAlphaBeta = it })
+                                                Text(tr("Показывать альфа- и бета-версии"), color = TextMain, fontSize = 13.sp)
+                                            }
+                                            OutlinedTextField(
+                                                value = newName,
+                                                onValueChange = { newName = it; createError = null },
+                                                label = { Text(tr("Название экземпляра")) },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                tr("Название автоматически подставляется по выбранной версии, его можно изменить."),
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            createError?.let {
+                                                Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                            }
+                                            HorizontalDivider()
+                                            Text(
+                                                tr("Уже есть готовая сборка с Modrinth? Импортируй её файлом .mrpack."),
+                                                color = TextMuted,
+                                                fontSize = 11.sp
+                                            )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    dialogAnim.close { showCreateDialog = false }
+                                                    importPack()
+                                                },
+                                                enabled = !packImportBusy && !installing,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Icon(Icons.Default.Download, contentDescription = null)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(tr("Импорт сборки .mrpack…"))
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(
+                                            onClick = {
+                                                val version = newVersion.trim()
+                                                val name = newName.trim().ifBlank { "Minecraft $version" }
+    
+                                                if (version.isEmpty()) {
+                                                    createError = tr("Выбери версию Minecraft")
+                                                } else if (profiles.any {
+                                                        it.name.equals(name, ignoreCase = true) ||
+                                                            LauncherPaths.instanceDirName(it.name).equals(LauncherPaths.instanceDirName(name), ignoreCase = true)
+                                                    }) {
+                                                    createError = tr("Экземпляр с таким названием уже существует")
+                                                } else {
+                                                    val savedLoader = if (installOptiFine) "OptiFine" else newLoader
+                                                    val created = Instance(name, version, savedLoader)
+                                                    profiles = profiles + created
+                                                    selectedName = created.name
+                                                    if (modTargetInstance.isBlank()) modTargetInstance = created.name
+                                                    if (logInstance.isBlank()) logInstance = created.name
+                                                    ProfileStore.save(profiles)
+                                                    status = tr("Профиль сохранён")
+                                                    newName = ""
+                                                    newLoader = "Vanilla"
+                                                    installOptiFine = false
+                                                    createError = null
+                                                    dialogAnim.close { showCreateDialog = false }
+                                                }
+                                            }
+                                        ) {
+                                            Text(tr("Создать"))
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(
+                                            onClick = {
+                                                dialogAnim.close { showCreateDialog = false }
+                                            }
+                                        ) {
+                                            Text(tr("Отмена"))
+                                        }
+                                    }
+                                )
+                            }
                         }
+                    if (toastAlpha > 0.01f) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .offset(y = (-54 + (1f - toastAlpha) * 16).dp)
+                                .graphicsLayer { alpha = toastAlpha },
+                            color = SurfaceB,
+                            shape = RoundedCornerShape(50),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Accent.copy(alpha = 0.5f)),
+                            shadowElevation = 6.dp
+                        ) {
+                            Row(Modifier.padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Accent, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(toastShown, fontSize = 13.sp, color = TextMain)
+                            }
+                        }
+                    }
                     }
                 }
             }
+            }
+        }
+        // Кнопки окна лежат поверх содержимого, поэтому контент начинается прямо от верхнего края.
+        // Шапка не масштабируется вместе с интерфейсом: кнопки окна всегда одного размера.
+        CompositionLocalProvider(LocalDensity provides baseDensity) {
+            AppTitleBar(TextMain)
+        }
         }
         }
     }
@@ -3847,7 +4561,18 @@ internal class ComposeLanguageStore(initial: String) : LanguageStore {
         }
 }
 
-fun main() = androidx.compose.ui.window.application {
+/** По умолчанию — системная рамка Windows. Свою шапку (в разработке) можно включить переменной MC_FRAME=custom. */
+val CUSTOM_FRAME: Boolean = System.getenv("MC_FRAME") == "custom"
+
+fun main() {
+    // Рендер по умолчанию выбирает сама библиотека. Для проверки можно задать MC_RENDER=OPENGL или SOFTWARE_FAST.
+    if (System.getProperty("skiko.renderApi") == null) {
+        System.getenv("MC_RENDER")?.takeIf { it.isNotBlank() }?.let { System.setProperty("skiko.renderApi", it) }
+    }
+    appMain()
+}
+
+fun appMain() = androidx.compose.ui.window.application {
     // Язык нужно установить до первой отрисовки, чтобы окно сразу открылось на сохранённом языке.
     remember { I18n.store = ComposeLanguageStore(GameSettings.language) }
     // Прокси и системные сетевые настройки нужно применить до первого сетевого запроса.
@@ -3858,7 +4583,9 @@ fun main() = androidx.compose.ui.window.application {
     androidx.compose.ui.window.Window(
         onCloseRequest = ::exitApplication,
         title = "Material Client",
-        state = windowState
+        state = windowState,
+        // Собственная шапка вместо системной (см. TitleBar.kt); углы скругляются областью окна Windows.
+        undecorated = CUSTOM_FRAME
     ) {
         SideEffect {
             try {
@@ -3869,12 +4596,59 @@ fun main() = androidx.compose.ui.window.application {
                 // Иконка окна необязательна.
             }
             window.minimumSize = java.awt.Dimension(1000, 650)
+            // Пока окно растягивается, незаполненная область должна быть тёмной, а не белой.
+            try {
+                val dark = java.awt.Color(0x10, 0x13, 0x18)
+                window.background = dark
+                window.contentPane.background = dark
+                window.rootPane.background = dark
+            } catch (_: Exception) { }
+            // Без системной рамки развёрнутое окно не должно перекрывать панель задач.
+            if (CUSTOM_FRAME) try {
+                window.maximizedBounds = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+            } catch (_: Exception) { }
         }
         LaunchedEffect(Unit) {
             // Let Compose/AWT create the native window before calling the Windows API.
             kotlinx.coroutines.delay(350)
             applyWindowsTitleBarTheme()
         }
-        App()
+        CompositionLocalProvider(LocalAppWindow provides (if (CUSTOM_FRAME) AppWindowControls(this, windowState, ::exitApplication) else null)) {
+            val maximized = windowState.placement == androidx.compose.ui.window.WindowPlacement.Maximized
+            // Углы скруглены, пока окно не развёрнуто на весь экран.
+            val windowShape = RoundedCornerShape(if (maximized) 0.dp else 14.dp)
+            // Область окна нужно пересчитывать при смене размера и развёртывании.
+            val regionScope = rememberCoroutineScope()
+            DisposableEffect(CUSTOM_FRAME) {
+                if (!CUSTOM_FRAME) return@DisposableEffect onDispose { }
+                var pending: kotlinx.coroutines.Job? = null
+                var cleared = false
+                val listener = object : java.awt.event.ComponentAdapter() {
+                    override fun componentResized(e: java.awt.event.ComponentEvent?) {
+                        // Пока размер меняется, область не трогаем (каждая её смена перерисовывает окно);
+                        // скругление возвращается, когда размер перестал меняться.
+                        if (!cleared) { clearWindowRegion(window); cleared = true }
+                        pending?.cancel()
+                        pending = regionScope.launch {
+                            kotlinx.coroutines.delay(150)
+                            applyRoundedWindowRegion(window, 14f, windowState.placement == androidx.compose.ui.window.WindowPlacement.Maximized)
+                            cleared = false
+                        }
+                    }
+                }
+                window.addComponentListener(listener)
+                onDispose { window.removeComponentListener(listener); pending?.cancel() }
+            }
+            LaunchedEffect(maximized) {
+                if (!CUSTOM_FRAME) return@LaunchedEffect
+                kotlinx.coroutines.delay(350)
+                applyRoundedWindowRegion(window, 14f, maximized)
+            }
+            Box(Modifier.fillMaxSize()) {
+                App()
+                if (CUSTOM_FRAME && !maximized) ResizeHandles(window)
+                if (CUSTOM_FRAME) WindowOutline(windowShape)
+            }
+        }
     }
 }

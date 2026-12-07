@@ -1,5 +1,6 @@
 package dev.materialclient
 
+import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -36,12 +37,14 @@ internal object InstanceSort {
     /** Возвращает новый список; одинаковые по ключу экземпляры идут по названию, порядок создания сохраняется при ADDED. */
     fun sort(list: List<Instance>, mode: String): List<Instance> {
         val byName = Comparator<Instance> { a, b -> a.name.compareTo(b.name, ignoreCase = true) }
-        return when (normalize(mode)) {
+        val sorted = when (normalize(mode)) {
             RECENT -> list.sortedWith(compareByDescending<Instance> { it.lastPlayed }.then(byName))
             NAME -> list.sortedWith(byName)
             VERSION -> list.sortedWith(Comparator<Instance> { a, b -> compareVersions(b.version, a.version) }.then(byName))
             else -> list
         }
+        // Закреплённые идут первыми, внутри групп порядок выбранной сортировки сохраняется.
+        return sorted.filter { it.pinned } + sorted.filter { !it.pinned }
     }
 }
 
@@ -92,6 +95,58 @@ internal object InstanceCopy {
             if (created) to.toFile().deleteRecursively() else to.toFile().listFiles()?.forEach { it.deleteRecursively() }
             throw e
         }
-        return source.copy(name = newName, lastPlayed = 0L, playTimeSec = 0L)
+        return source.copy(name = newName, lastPlayed = 0L, playTimeSec = 0L, pinned = false)
+    }
+}
+
+
+/** Переименование экземпляра: переносит папку игры и копии миров под новое имя. */
+internal object InstanceRename {
+    /** Текст ошибки для нового названия или null, если оно подходит. */
+    fun validate(newName: String, current: Instance, all: List<Instance>): String? {
+        val name = newName.trim()
+        if (name.isEmpty()) return tr("Укажи название экземпляра")
+        val clash = all.any {
+            it.name != current.name &&
+                (it.name.equals(name, ignoreCase = true) ||
+                    LauncherPaths.instanceDirName(it.name).equals(LauncherPaths.instanceDirName(name), ignoreCase = true))
+        }
+        return if (clash) tr("Экземпляр с таким названием уже существует") else null
+    }
+
+    /**
+     * Возвращает запись с новым названием. Если папку не удалось перенести, всё откатывается назад,
+     * а ошибка начинается с «Не удалось переименовать».
+     */
+    fun rename(source: Instance, newName: String): Instance {
+        val name = newName.trim()
+        if (name == source.name) return source
+        val pairs = listOf(
+            LauncherPaths.instanceDir(source.name) to LauncherPaths.instanceDir(name),
+            WorldBackups.backupsDir(source.name) to WorldBackups.backupsDir(name)
+        )
+        val done = mutableListOf<Pair<File, File>>()
+        try {
+            for ((from, to) in pairs) if (move(from, to)) done += from to to
+        } catch (e: Exception) {
+            for ((from, to) in done.asReversed()) runCatching { move(to, from) }
+            throw IOException(tr("Не удалось переименовать: {0}", e.message ?: e.javaClass.simpleName))
+        }
+        return source.copy(name = name)
+    }
+
+    /** Переносит папку; true, если что-то перенесено. Смена только регистра букв идёт через временное имя. */
+    private fun move(from: File, to: File): Boolean {
+        if (from.name == to.name || !from.exists()) return false
+        if (from.name.equals(to.name, ignoreCase = true)) {
+            val tmp = File(from.parentFile, from.name + ".rename-tmp")
+            Files.move(from.toPath(), tmp.toPath())
+            Files.move(tmp.toPath(), to.toPath())
+            return true
+        }
+        if (to.exists()) throw IOException(tr("папка «{0}» уже существует", to.name))
+        to.parentFile?.mkdirs()
+        Files.move(from.toPath(), to.toPath())
+        return true
     }
 }

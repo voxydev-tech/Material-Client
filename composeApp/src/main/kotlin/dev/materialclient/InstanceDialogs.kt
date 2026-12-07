@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,10 +46,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -65,9 +66,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val DlgAccent = Color(0xFF72E5D1)
-private val DlgMuted = Color(0xFFADB4BE)
-private val DlgSurface = Color(0xFF292E35)
+/** Цвета окон. Main.kt обновляет их при смене темы, поэтому окна перекрашиваются вместе с лаунчером. */
+internal class DlgPalette(val accent: Color, val surface: Color, val muted: Color)
+
+internal var dlgPalette by mutableStateOf(DlgPalette(Color(0xFF72E5D1), Color(0xFF292E35), Color(0xFFADB4BE)))
+
+private val DlgAccent: Color get() = dlgPalette.accent
+private val DlgMuted: Color get() = dlgPalette.muted
+private val DlgSurface: Color get() = dlgPalette.surface
 
 internal fun instanceIconVector(key: String, loader: String): ImageVector = when (key) {
     "cube" -> Icons.Default.ViewInAr
@@ -138,7 +144,7 @@ internal fun InstanceIconBadge(profile: Instance, selected: Boolean, size: Dp = 
     }
 }
 
-private fun chooseFile(title: String, mode: Int, suggestion: String): File? {
+internal fun chooseFile(title: String, mode: Int, suggestion: String): File? {
     val dialog = FileDialog(null as Frame?, title, mode)
     dialog.file = suggestion
     dialog.isVisible = true
@@ -155,6 +161,8 @@ private fun StatusText(text: String) {
 /** Выбор значка, цвета и своей картинки для экземпляра. */
 @Composable
 internal fun IconPickerDialog(profile: Instance, onDismiss: () -> Unit, onSave: (Instance) -> Unit) {
+    val dialogAnim = rememberDialogAnim()
+    val onDismiss = dialogAnim.wrap(onDismiss)
     var key by remember { mutableStateOf(profile.icon) }
     var color by remember { mutableStateOf(profile.iconColor) }
     var status by remember { mutableStateOf("") }
@@ -169,6 +177,7 @@ internal fun IconPickerDialog(profile: Instance, onDismiss: () -> Unit, onSave: 
         onDismiss()
     }
     AlertDialog(
+        modifier = Modifier.dialogPop(dialogAnim),
         onDismissRequest = { cancel() },
         title = { Text(tr("Значок экземпляра")) },
         text = {
@@ -240,6 +249,8 @@ internal fun IconPickerDialog(profile: Instance, onDismiss: () -> Unit, onSave: 
 /** Миры экземпляра и их резервные копии. [running] — игра запущена: восстановление тогда запрещено. */
 @Composable
 internal fun WorldsDialog(profile: Instance, running: Boolean, onDismiss: () -> Unit) {
+    val dialogAnim = rememberDialogAnim()
+    val onDismiss = dialogAnim.wrap(onDismiss)
     val scope = rememberCoroutineScope()
     var refresh by remember { mutableStateOf(0) }
     var worlds by remember { mutableStateOf<List<WorldInfo>>(emptyList()) }
@@ -272,6 +283,7 @@ internal fun WorldsDialog(profile: Instance, running: Boolean, onDismiss: () -> 
         }
     }
     AlertDialog(
+        modifier = Modifier.dialogPop(dialogAnim),
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(tr("Миры и резервные копии")) },
         text = {
@@ -345,6 +357,8 @@ internal fun WorldsDialog(profile: Instance, running: Boolean, onDismiss: () -> 
 /** Экспорт экземпляра в .mrpack. */
 @Composable
 internal fun ExportPackDialog(profile: Instance, onDismiss: () -> Unit) {
+    val dialogAnim = rememberDialogAnim()
+    val onDismiss = dialogAnim.wrap(onDismiss)
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(profile.name) }
     var version by remember { mutableStateOf("1.0.0") }
@@ -352,6 +366,7 @@ internal fun ExportPackDialog(profile: Instance, onDismiss: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     AlertDialog(
+        modifier = Modifier.dialogPop(dialogAnim),
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(tr("Экспорт сборки (.mrpack)")) },
         text = {
@@ -401,12 +416,14 @@ internal fun ExportPackDialog(profile: Instance, onDismiss: () -> Unit) {
 
 /** Блок «Скин игрока» для офлайн-аккаунта: выбор PNG, превью лица и установка мода CustomSkinLoader. */
 @Composable
-internal fun SkinSettings(nick: String, instances: List<Instance>) {
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+internal fun SkinSettings(nick: String, instances: List<Instance>, showTitle: Boolean = true, onChanged: () -> Unit = {}) {
     val scope = rememberCoroutineScope()
     var refresh by remember { mutableStateOf(0) }
     var status by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var editorOpen by remember { mutableStateOf(false) }
     val skinFile = OfflineSkins.libraryFile(nick)
     val hasSkin = OfflineSkins.hasSkin(nick)
     val face by produceState<ImageBitmap?>(initialValue = null, nick, refresh) {
@@ -415,7 +432,7 @@ internal fun SkinSettings(nick: String, instances: List<Instance>) {
         } else null
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(tr("Скин игрока"), fontSize = 16.sp)
+        if (showTitle) Text(tr("Скин игрока"), fontSize = 16.sp)
         Text(
             tr("Скин привязан к нику. В офлайн-режиме Minecraft сам его не показывает, поэтому нужен мод CustomSkinLoader: лаунчер положит скин в папку каждого экземпляра, а мод можно поставить кнопкой ниже (только для Fabric, Forge, NeoForge и Quilt)."),
             color = DlgMuted, fontSize = 12.sp
@@ -431,7 +448,7 @@ internal fun SkinSettings(nick: String, instances: List<Instance>) {
                 Text(if (hasSkin) tr("Скин выбран") else tr("Скин не выбран"), color = DlgMuted, fontSize = 12.sp)
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 enabled = !busy && OfflineSkins.validNick(nick),
                 onClick = {
@@ -445,6 +462,7 @@ internal fun SkinSettings(nick: String, instances: List<Instance>) {
                             }
                             status = tr("Скин сохранён для ника {0}.", nick)
                             refresh++
+                            onChanged()
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -455,12 +473,14 @@ internal fun SkinSettings(nick: String, instances: List<Instance>) {
                     }
                 }
             ) { Text(tr("Выбрать скин…")) }
+            OutlinedButton(enabled = !busy && OfflineSkins.validNick(nick), onClick = { editorOpen = true }) { Text(tr("Редактор…")) }
             if (hasSkin) {
                 TextButton(enabled = !busy, onClick = {
                     OfflineSkins.remove(nick)
                     instances.forEach { OfflineSkins.removeFrom(it.name, nick) }
                     status = tr("Скин удалён.")
                     refresh++
+                    onChanged()
                 }) { Text(tr("Убрать скин")) }
             }
             Box {
@@ -493,4 +513,76 @@ internal fun SkinSettings(nick: String, instances: List<Instance>) {
         }
         StatusText(status)
     }
+    if (editorOpen) {
+        SkinEditorDialog(
+            nick = nick,
+            instances = instances,
+            onSaved = {
+                status = tr("Скин сохранён для ника {0}.", nick)
+                refresh++
+                onChanged()
+            },
+            onDismiss = { editorOpen = false }
+        )
+    }
 }
+
+
+/** Компактный пункт контекстного меню: ниже и мельче стандартного, чтобы меню не занимало пол-окна. */
+@Composable
+internal fun MenuRow(text: String, icon: ImageVector, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
+    val color = when {
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        danger -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(
+        Modifier.fillMaxWidth().widthIn(min = 190.dp).height(34.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(text, color = color, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+
+/** Лицо скина для ника (голова со вторым слоем); если скина нет, показывается значок человечка. */
+@Composable
+internal fun SkinFace(nick: String, revision: Int, modifier: Modifier = Modifier) {
+    val face by produceState<ImageBitmap?>(initialValue = null, nick, revision) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                if (OfflineSkins.hasSkin(nick)) OfflineSkins.face(OfflineSkins.libraryFile(nick), 8).toComposeImageBitmap() else null
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    val shown = face
+    if (shown != null) {
+        Image(shown, contentDescription = null, filterQuality = FilterQuality.None, modifier = modifier.clip(RoundedCornerShape(8.dp)))
+    } else {
+        Box(modifier, contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.Person, contentDescription = null, tint = DlgMuted, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+/** Окно скина: открывается по клику на лицо рядом с кнопкой «Играть». */
+@Composable
+internal fun SkinDialog(nick: String, instances: List<Instance>, onChanged: () -> Unit, onDismiss: () -> Unit) {
+    val dialogAnim = rememberDialogAnim()
+    val onDismiss = dialogAnim.wrap(onDismiss)
+    AlertDialog(
+        modifier = Modifier.dialogPop(dialogAnim),
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Скин игрока")) },
+        text = { SkinSettings(nick, instances, showTitle = false, onChanged = onChanged) },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("Закрыть")) } }
+    )
+}
+
+

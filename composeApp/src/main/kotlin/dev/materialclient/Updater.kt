@@ -7,7 +7,7 @@ import java.io.File
 
 /** Версия этого лаунчера. Меняй её вместе с `version` и `packageVersion` в composeApp/build.gradle.kts. */
 internal object AppInfo {
-    const val VERSION = "1.0.1"
+    const val VERSION = "1.1.0"
 
     /** Репозиторий релизов по умолчанию («владелец/имя»). Пользователь может задать свой в «О лаунчере». */
     const val DEFAULT_REPO = "voxydev-tech/Material-Client"
@@ -27,6 +27,27 @@ internal data class UpdateInfo(
     val assetSize: Long,
     val prerelease: Boolean
 )
+
+/** Заметки последнего релиза для вкладки «Главная». */
+internal data class ReleaseNotes(val tag: String, val lines: List<String>, val pageUrl: String) {
+    companion object {
+        @Volatile var cached: ReleaseNotes? = null
+
+        /** Превращает markdown описания релиза в короткие строки без разметки. */
+        fun toLines(body: String): List<String> = body.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("```") && !it.matches(Regex("^[-*_=]{3,}$")) }
+            .map { line ->
+                line.trimStart('#', ' ')
+                    .removePrefix("- ").removePrefix("* ").removePrefix("+ ")
+                    .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+                    .replace("**", "").replace("__", "").replace("`", "")
+                    .trim()
+            }
+            .filter { it.isNotEmpty() }
+            .take(8)
+    }
+}
 
 /**
  * Проверка и установка новой версии лаунчера через релизы GitHub.
@@ -98,6 +119,23 @@ internal object Updater {
             assetUrl = asset?.let { str(it, "browser_download_url") },
             assetSize = asset?.get("size")?.takeUnless { it.isJsonNull }?.asLong ?: -1L,
             prerelease = release.get("prerelease")?.asBoolean == true
+        )
+    }
+
+    /** Самый свежий опубликованный релиз репозитория с его описанием (независимо от установленной версии). */
+    fun latestNotes(repo: String): ReleaseNotes? {
+        val clean = repo.trim()
+        require(isValidRepo(clean)) { tr("Укажи репозиторий в виде «владелец/имя».") }
+        val releases = JsonParser.parseString(Net.getText("$apiBase/repos/$clean/releases?per_page=20")).asJsonArray
+        val best = releases.map { it.asJsonObject }
+            .filter { it.get("draft")?.asBoolean != true }
+            .mapNotNull { release -> str(release, "tag_name")?.let { tag -> parseVersion(tag)?.let { release to it } } }
+            .maxWithOrNull { a, b -> compare(a.second, b.second) }
+            ?.first ?: return null
+        return ReleaseNotes(
+            tag = str(best, "tag_name").orEmpty(),
+            lines = ReleaseNotes.toLines(str(best, "body").orEmpty()),
+            pageUrl = str(best, "html_url").orEmpty()
         )
     }
 
