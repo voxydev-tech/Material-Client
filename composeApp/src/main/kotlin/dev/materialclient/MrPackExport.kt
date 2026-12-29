@@ -23,10 +23,12 @@ internal class MrPackExportReport(val linked: Int, val bundled: Int, val lookupF
  * записываются ссылками (архив получается маленьким), остальное кладётся в overrides.
  */
 internal object MrPackExport {
-    private val excludedTop = setOf("logs", "crash-reports", "screenshots", "backups", ".fabric", ".mixin.out", "modrinth-mods.json", "icon.png", ".modrinth-unused")
+    private val excludedTop = setOf("logs", "crash-reports", "screenshots", "backups", ".fabric", ".mixin.out", "modrinth-mods.json", "icon.png", ".modrinth-unused",
+        // Личное: журналы с путями и ником, история команд, список игроков.
+        "launcher-output.log", "usercache.json", "usernamecache.json", "command_history.txt")
     private val linkable = mapOf("mods" to ".jar", "resourcepacks" to ".zip", "shaderpacks" to ".zip")
 
-    private fun skipFile(name: String) = name.endsWith(".part") || name == "session.lock" || name == ".DS_Store" || name == "Thumbs.db"
+    private fun skipFile(name: String) = name.endsWith(".part") || name.startsWith("hs_err_pid") || name == "session.lock" || name == ".DS_Store" || name == "Thumbs.db"
 
     private fun digest(file: File, algorithm: String): String {
         val md = MessageDigest.getInstance(algorithm)

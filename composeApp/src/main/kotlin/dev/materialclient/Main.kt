@@ -1,5 +1,6 @@
 package dev.materialclient
 
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import kotlin.coroutines.coroutineContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
@@ -117,7 +118,7 @@ private fun LoaderLogo(domain: String, label: String, fallbackColor: Color, size
                     readTimeout = 3500
                     setRequestProperty("User-Agent", "MaterialClient/1.0")
                 }
-                connection.getInputStream().use { stream -> ImageIO.read(stream)?.toComposeImageBitmap() }
+                ImageCache.get(url.toString(), 144) { connection.getInputStream().use { readImage(it) } }
             } catch (_: Exception) {
                 null
             }
@@ -152,6 +153,8 @@ private val AccentPalette: List<Pair<String, Color>> = listOf(
 )
 
 private val AppBg = Color(0xFF17191D)
+/** Насколько плотные плашки: меньше число — прозрачнее. */
+private const val PANEL_ALPHA = 0.68f
 private val SurfaceA = Color(0xFF202329)
 private val SurfaceB = Color(0xFF292E35)
 private val Accent = Color(0xFF72E5D1)
@@ -182,7 +185,7 @@ data class Instance(
     val pinned: Boolean = false
 )
 
-private object ProfileStore {
+internal object ProfileStore {
     private val file = File(
         System.getProperty("user.home"),
         ".material-client/profiles.properties"
@@ -432,6 +435,20 @@ internal object MinecraftInstaller {
         )
     }
 
+    /** Контрольная сумма рядом с файлом на официальном сайте; null, если сайт не отвечает. */
+    private fun officialSha1(url: String): String? = try {
+        val connection = Net.open("$url.sha1", 8_000, 8_000)
+        try {
+            if (connection.responseCode !in 200..299) null
+            else connection.inputStream.bufferedReader().use { it.readText() }.trim().take(40)
+                .takeIf { it.matches(Regex("[0-9a-fA-F]{40}")) }
+        } finally {
+            connection.disconnect()
+        }
+    } catch (_: java.io.IOException) {
+        null
+    }
+
     private fun sha1(file: File): String {
         val digest = MessageDigest.getInstance("SHA-1")
         file.inputStream().buffered().use { input ->
@@ -553,7 +570,7 @@ internal object MinecraftInstaller {
                     DownloadItem(
                         spec.installerUrl(candidate),
                         file,
-                        null,
+                        officialSha1(spec.installerUrl(candidate)),
                         listOfNotNull(spec.installerMirrorUrl(candidate))
                     )
                 ) { _, read, total ->
@@ -982,6 +999,15 @@ internal object MinecraftInstaller {
             val semaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
             val progressLock = Any()
             val partialProgress = mutableMapOf<String, Float>()
+            // Тысячи мелких файлов не должны перерисовывать окно на каждый чих.
+            val lastProgress = java.util.concurrent.atomic.AtomicLong(0)
+            val lastStatus = java.util.concurrent.atomic.AtomicLong(0)
+            fun due(last: java.util.concurrent.atomic.AtomicLong, done: Int): Boolean {
+                val now = System.nanoTime()
+                if (done < allJobs.size && now - last.get() < 100_000_000L) return false
+                last.set(now)
+                return true
+            }
 
             onStatus(tr("Загрузка файлов в {0} потоков: 0 / {1}", MAX_CONCURRENT_DOWNLOADS, allJobs.size))
             coroutineScope {
@@ -999,7 +1025,7 @@ internal object MinecraftInstaller {
                                         .coerceIn(0f, 1f)
                                     completed.get() to overall
                                 }
-                                onProgress(fileName, bytesRead, totalBytes, snapshot.first, allJobs.size, snapshot.second)
+                                if (due(lastProgress, snapshot.first)) onProgress(fileName, bytesRead, totalBytes, snapshot.first, allJobs.size, snapshot.second)
                             }
                             val snapshot = synchronized(progressLock) {
                                 val done = completed.incrementAndGet()
@@ -1008,8 +1034,8 @@ internal object MinecraftInstaller {
                                     .coerceIn(0f, 1f)
                                 done to overall
                             }
-                            onStatus(tr("Загрузка файлов: {0} / {1}", snapshot.first, allJobs.size))
-                            onProgress(
+                            if (due(lastStatus, snapshot.first)) onStatus(tr("Загрузка файлов: {0} / {1}", snapshot.first, allJobs.size))
+                            if (due(lastProgress, snapshot.first)) onProgress(
                                 item.file.name,
                                 item.file.length(),
                                 item.file.length(),
@@ -1079,7 +1105,7 @@ data class ModrinthMod(
 )
 
 @Composable
-private fun ModrinthProjectIcon(url: String?, title: String) {
+internal fun ModrinthProjectIcon(url: String?, title: String) {
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, url) {
         value = withContext(Dispatchers.IO) {
             if (url.isNullOrBlank()) null else try {
@@ -1088,13 +1114,13 @@ private fun ModrinthProjectIcon(url: String?, title: String) {
                     readTimeout = 7000
                     setRequestProperty("User-Agent", "MaterialClient/1.0")
                 }
-                connection.getInputStream().use { stream -> ImageIO.read(stream)?.toComposeImageBitmap() }
+                ImageCache.get(url, 144) { connection.getInputStream().use { readImage(it) } }
             } catch (_: Exception) { null }
         }
     }
     Surface(
-        modifier = Modifier.size(72.dp),
-        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.size(48.dp),
+        shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp
     ) {
@@ -1102,7 +1128,7 @@ private fun ModrinthProjectIcon(url: String?, title: String) {
             Image(bitmap = bitmap!!, contentDescription = "$title icon", modifier = Modifier.fillMaxSize())
         } else {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                Icon(Icons.Default.Extension, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp))
+                Icon(Icons.Default.Extension, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
             }
         }
     }
@@ -1119,7 +1145,7 @@ private fun NewsThumbnail(url: String?, accent: Color, accentSoft: Color) {
                     readTimeout = 8000
                     setRequestProperty("User-Agent", "MaterialClient/1.0")
                 }
-                connection.getInputStream().use { stream -> ImageIO.read(stream)?.toComposeImageBitmap() }
+                ImageCache.get(url, 640) { connection.getInputStream().use { readImage(it) } }
             } catch (_: Exception) { null }
         }
     }
@@ -1162,6 +1188,7 @@ fun App() {
     var accentChoice by remember { mutableStateOf(savedTheme.getProperty("themeChoice", "Бирюзовый")) }
     var customHex by remember { mutableStateOf(savedTheme.getProperty("themeCustomHex", "#72E5D1")) }
     var amoled by remember { mutableStateOf(savedTheme.getProperty("amoled", "false") == "true") }
+    var snow by remember { mutableStateOf(savedTheme.getProperty("snow", "true") != "false") }
     var uiScale by remember { mutableFloatStateOf(savedTheme.getProperty("uiScale", "1.0").toFloatOrNull()?.coerceIn(0.8f, 1.6f) ?: 1.0f) }
     var uiScalePending by remember { mutableFloatStateOf(uiScale) }
     var scaleHintTick by remember { mutableStateOf(0) }
@@ -1278,6 +1305,11 @@ fun App() {
         mutableStateOf(profiles.firstOrNull()?.name.orEmpty())
     }
     var modTargetInstance by remember { mutableStateOf(profiles.firstOrNull()?.name.orEmpty()) }
+    // Что сейчас качается.
+    var modQueue by remember { mutableStateOf(emptySet<String>()) }
+    var modInstalledCount by remember { mutableStateOf(0) }
+    // Не больше четырёх загрузок разом, чтобы не забить интернет.
+    val modDownloadSlots = remember { kotlinx.coroutines.sync.Semaphore(4) }
     val selectedProfile = profiles.firstOrNull { it.name == selectedName }
 
     var versions by remember { mutableStateOf<List<GameVersion>>(emptyList()) }
@@ -1401,16 +1433,18 @@ fun App() {
         }
     }
 
-    fun importPack() {
+    var showModpacks by remember { mutableStateOf(false) }
+
+    // Общий путь для файла с компьютера и для сборки, скачанной с Modrinth.
+    fun importFrom(temporary: Boolean = false, source: suspend () -> File) {
         if (packImportBusy || installing) return
-        val dialog = FileDialog(null as Frame?, tr("Выбери файл сборки (.mrpack)"), FileDialog.LOAD)
-        dialog.file = "*.mrpack"
-        dialog.isVisible = true
-        val chosen = dialog.file?.let { File(dialog.directory, it) } ?: return
         packImportBusy = true
         packImportStatus = tr("Читаем сборку…")
         scope.launch {
+            var downloadedFile: File? = null
             try {
+                val chosen = source()
+                if (temporary) downloadedFile = chosen
                 val index = withContext(kotlinx.coroutines.Dispatchers.IO) { MrPack.read(chosen) }
                 val name = MrPack.uniqueName(MrPack.suggestedName(index, tr("Сборка")), profiles.map { it.name })
                 val created = Instance(name, index.minecraft, index.loader)
@@ -1429,10 +1463,21 @@ fun App() {
             } catch (e: Exception) {
                 packImportStatus = tr("Ошибка: не удалось импортировать сборку: {0}", e.message ?: tr("ошибка"))
             } finally {
+                downloadedFile?.delete()
                 packImportBusy = false
             }
         }
     }
+
+    fun importPack() {
+        if (packImportBusy || installing) return
+        val dialog = FileDialog(null as Frame?, tr("Выбери файл сборки (.mrpack)"), FileDialog.LOAD)
+        dialog.file = "*.mrpack"
+        dialog.isVisible = true
+        val chosen = dialog.file?.let { File(dialog.directory, it) } ?: return
+        importFrom { chosen }
+    }
+
     fun duplicateInstance(source: Instance) {
         if (packImportBusy || installing) return
         if (gameRunning && runningInstance == source.name) {
@@ -1700,6 +1745,12 @@ fun App() {
 
     SideEffect { dlgPalette = DlgPalette(Accent, SurfaceB, TextMuted) }
 
+    // Шапка окна повторяет цвет фона; задержка ждёт появления окна и конца анимации.
+    LaunchedEffect(AppBg) {
+        kotlinx.coroutines.delay(400)
+        applyCaptionColor(AppBg, TextMain)
+    }
+
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Accent,
@@ -1708,6 +1759,7 @@ fun App() {
             secondary = Accent,
             background = AppBg,
             surface = SurfaceA,
+            surfaceContainer = SurfaceB.copy(alpha = 0.90f), // выпадающие меню
             onSurface = TextMain
         ),
         // Скругление выпадающих и контекстных меню (по умолчанию у них extraSmall = 4 dp).
@@ -1832,7 +1884,7 @@ fun App() {
                     .width((68f + 136f * sideFrac).dp)
                     .fillMaxHeight()
                     .hoverable(sideSource)
-                    .background(SurfaceA)
+                    .background(SurfaceA.copy(alpha = 0.85f))
                     .clipToBounds()
                     .padding(12.dp)
             ) {
@@ -2029,7 +2081,8 @@ fun App() {
                     .padding(start = 68.dp)
                     // Страница чуть отъезжает вправо вместе с раскрытием панели.
                     .graphicsLayer { translationX = 18.dp.toPx() * sideFrac }
-                    .background(AppBg),
+                    .background(AppBg)
+                    .materialBackdrop(Accent),
                 transitionSpec = {
                     (slideInVertically(tween(320, easing = FastOutSlowInEasing)) { (it * 0.4f).toInt() } + fadeIn(tween(240))) togetherWith
                         (slideOutVertically(tween(320, easing = FastOutSlowInEasing)) { -(it * 0.4f).toInt() } + fadeOut(tween(240)))
@@ -2040,7 +2093,7 @@ fun App() {
                 Modifier
                     .fillMaxSize()
                     .then(
-                        if (animPage == "Настройки" || animPage == "Главная") Modifier.verticalScroll(rememberScrollState())
+                        if (animPage == "Настройки" || animPage == "Главная") run { val pageScroll = rememberScrollState(); Modifier.smoothWheel(pageScroll).verticalScroll(pageScroll) }
                         else Modifier
                     )
                     .padding(horizontal = 30.dp, vertical = 26.dp)
@@ -2115,14 +2168,14 @@ fun App() {
                         )
                         Spacer(Modifier.height(18.dp))
                         // Большая карточка: выбранный экземпляр и быстрый запуск.
-                        Surface(color = SurfaceA, shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
+                        Surface(color = SurfaceA.copy(alpha = PANEL_ALPHA), border = androidx.compose.foundation.BorderStroke(1.dp, TextMain.copy(alpha = 0.10f)), shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 Modifier.padding(22.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
                                 Box(
-                                    Modifier.size(72.dp).background(AccentSoft, RoundedCornerShape(20.dp)),
+                                    Modifier.size(72.dp).background(AccentSoft, Cookie),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(Icons.Default.Computer, contentDescription = null, tint = Accent, modifier = Modifier.size(38.dp))
@@ -2179,7 +2232,7 @@ fun App() {
                                 tr("Всего в игре") to if (totalSec >= 60) PlayTime.format(totalSec) else "—",
                                 tr("Версия лаунчера") to AppInfo.VERSION
                             ).forEach { (label, value) ->
-                                Surface(color = SurfaceA, shape = RoundedCornerShape(18.dp), modifier = Modifier.weight(1f)) {
+                                Surface(color = SurfaceA.copy(alpha = PANEL_ALPHA), border = androidx.compose.foundation.BorderStroke(1.dp, TextMain.copy(alpha = 0.10f)), shape = RoundedCornerShape(18.dp), modifier = Modifier.weight(1f)) {
                                     Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                                         Text(label, color = TextMuted, fontSize = 12.sp)
                                         Text(value, color = TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -2258,7 +2311,7 @@ fun App() {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         row.forEach { item ->
                                             Surface(
-                                                color = SurfaceA,
+                                                color = SurfaceA.copy(alpha = PANEL_ALPHA),
                                                 shape = RoundedCornerShape(12.dp),
                                                 border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
                                                 modifier = Modifier.weight(1f).bouncy(1.02f, 0.98f).clip(RoundedCornerShape(12.dp)).clickable {
@@ -2301,7 +2354,7 @@ fun App() {
                     }
                     "Экземпляры" -> {
                         Spacer(Modifier.height(14.dp))
-                        if (profiles.size > 1) {
+                        if (profiles.size > 1 || instanceQuery.isNotEmpty()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = instanceQuery,
@@ -2489,8 +2542,24 @@ fun App() {
                             Text(if (catalogKind == ContentKind.MOD) tr("Для этой версии Minecraft и загрузчика ничего не найдено.") else tr("Для этой версии Minecraft ничего не найдено."), color = TextMuted)
                         }
 
+                        // Что уже стоит в выбранной сборке: список обновляется после каждой установки.
+                        var installedIds by remember(modTargetInstance, catalogKind) { mutableStateOf(emptySet<String>()) }
+                        LaunchedEffect(modTargetInstance, catalogKind, modInstalledCount) {
+                            installedIds = if (modTargetInstance.isBlank()) emptySet() else installedProjects(
+                                File(InstalledMods.dir(modTargetInstance).parentFile, catalogKind.folder), catalogKind.extensions
+                            )
+                        }
+
+                        // Список подгружается порциями, когда долистываешь до конца.
+                        var noMoreMods by remember(modTargetInstance, catalogTarget?.version, modLoaderFilter, modQuery, catalogKind) { mutableStateOf(false) }
+
+                        // Новый поиск или фильтр начинается с верха списка.
+                        val catalogState = remember(modTargetInstance, modLoaderFilter, modQuery, catalogKind) {
+                            androidx.compose.foundation.lazy.LazyListState()
+                        }
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            state = catalogState,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             items(mods) { mod ->
@@ -2501,56 +2570,91 @@ fun App() {
                                     )
                                 ) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                        verticalAlignment = Alignment.Top
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         ModrinthProjectIcon(mod.iconUrl, mod.title)
                                         Column(Modifier.weight(1f)) {
                                             Text(
                                                 mod.title,
-                                                fontSize = 17.sp,
+                                                fontSize = 14.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = TextMain
                                             )
 
-                                            Spacer(Modifier.height(4.dp))
-
                                             Text(
                                                 mod.description,
                                                 color = TextMuted,
-                                                maxLines = 3,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-
-                                            Spacer(Modifier.height(8.dp))
 
                                             Text(
                                                 tr("Автор: {0} • Загрузок: {1}", mod.author, String.format(java.util.Locale.US, "%,d", mod.downloads)),
                                                 color = TextMuted,
-                                                fontSize = 12.sp
+                                                fontSize = 11.sp,
+                                                maxLines = 1
                                             )
-                                            Spacer(Modifier.height(8.dp))
-                                            Button(onClick = {
+                                        }
+                                        val queueKey = "$modTargetInstance|$catalogKind|${mod.id}"
+                                        Box {
+                                        Button(enabled = mod.id !in installedIds && queueKey !in modQueue, onClick = {
                                             val target = profiles.firstOrNull { it.name == modTargetInstance }
+                                            val kind = catalogKind
                                             if (target == null) { modInstallStatus = tr("Ошибка: сначала создай экземпляр") }
-                                            else if (catalogKind != ContentKind.MOD) scope.launch {
-                                                modInstallStatus = tr("Скачиваем {0}…", mod.title)
-                                                try { modInstallStatus = ModrinthApi.installContent(catalogKind, mod.id, target) { progress -> modInstallStatus = progress } }
-                                                catch (e: CancellationException) { throw e }
-                                                catch (e: Exception) { modInstallStatus = tr("Ошибка установки {0}: {1}", mod.title, e.message ?: e.javaClass.simpleName) }
+                                            else if (kind == ContentKind.MOD && modLoaderFilter != "Все" && !target.loader.equals(modLoaderFilter, true)) { modInstallStatus = tr("Ошибка: выбранный экземпляр использует {0}, а фильтр — {1}", target.loader, modLoaderFilter) }
+                                            else {
+                                                modQueue = modQueue + queueKey
+                                                modInstallStatus = null
+                                                scope.launch {
+                                                    try {
+                                                        modDownloadSlots.withPermit {
+                                                            val result = if (kind == ContentKind.MOD) ModrinthApi.installLatestCompatible(mod.id, target) { }
+                                                                else ModrinthApi.installContent(kind, mod.id, target) { }
+                                                            // Сразу пишем «Установлено», не дожидаясь перепроверки папки.
+                                                            installedIds = installedIds + mod.id
+                                                            // Сверху пишем только о проблемах.
+                                                            if (I18n.isProblem(result)) modInstallStatus = result
+                                                        }
+                                                    }
+                                                    catch (e: CancellationException) { throw e }
+                                                    catch (e: Exception) { modInstallStatus = tr("Ошибка установки {0}: {1}", mod.title, e.message ?: e.javaClass.simpleName) }
+                                                    finally {
+                                                        modQueue = modQueue - queueKey
+                                                        modInstalledCount++
+                                                    }
+                                                }
                                             }
-                                            else if (modLoaderFilter != "Все" && !target.loader.equals(modLoaderFilter, true)) { modInstallStatus = tr("Ошибка: выбранный экземпляр использует {0}, а фильтр — {1}", target.loader, modLoaderFilter) }
-                                            else scope.launch {
-                                                modInstallStatus = tr("Скачиваем {0}…", mod.title)
-                                                try { modInstallStatus = ModrinthApi.installLatestCompatible(mod.id, target) { progress -> modInstallStatus = progress } }
-                                                catch (e: CancellationException) { throw e }
-                                                catch (e: Exception) { modInstallStatus = tr("Ошибка установки {0}: {1}", mod.title, e.message ?: e.javaClass.simpleName) }
-                                            }
-                                            }) { Text(tr("Установить в экземпляр")) }
+                                        }) { Text(if (mod.id in installedIds) tr("Установлено") else tr("Установить")) }
+                                        // Волна лежит поверх и повторяет размер кнопки.
+                                        if (queueKey in modQueue) WavyOutline(Accent, Modifier.matchParentSize())
                                         }
                                     }
                                 }
+                            }
+                            if (mods.isNotEmpty() && !noMoreMods && !modsLoading) item {
+                                LaunchedEffect(mods.size, modTargetInstance, modLoaderFilter, modQuery, catalogKind) {
+                                    try {
+                                        val more = ModrinthApi.search(
+                                            modQuery,
+                                            catalogTarget?.version,
+                                            if (catalogKind != ContentKind.MOD || modLoaderFilter == "Все") null else modLoaderFilter,
+                                            catalogKind.projectType,
+                                            offset = mods.size
+                                        )
+                                        val fresh = more.filter { new -> mods.none { it.id == new.id } }
+                                        if (fresh.isEmpty()) noMoreMods = true else mods = mods + fresh
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        noMoreMods = true
+                                    }
+                                }
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
                         }
                     }
@@ -2699,8 +2803,13 @@ fun App() {
                             }
                         }
 
+                        var modIcons by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+                        LaunchedEffect(installedMods, modTargetInstance) {
+                            modIcons = installedIcons(InstalledMods.dir(modTargetInstance), installedMods.map { it.fileName })
+                        }
+
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             items(installedMods, key = { it.fileName }) { mod ->
@@ -2722,6 +2831,8 @@ fun App() {
                                                 installedModsRefresh += 1
                                             }
                                         )
+                                        ModrinthProjectIcon(modIcons[mod.fileName], mod.name)
+                                        Spacer(Modifier.width(10.dp))
                                         Column(Modifier.weight(1f)) {
                                             Text(
                                                 listOfNotNull(mod.name, mod.version).joinToString("  "),
@@ -2912,7 +3023,7 @@ fun App() {
                                 if (logLines.isNotEmpty()) logListState.scrollToItem(logLines.lastIndex)
                             }
                             Surface(
-                                color = SurfaceA,
+                                color = SurfaceA.copy(alpha = PANEL_ALPHA), border = androidx.compose.foundation.BorderStroke(1.dp, TextMain.copy(alpha = 0.10f)),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth().weight(1f)
                             ) {
@@ -3052,6 +3163,20 @@ fun App() {
                                 onCheckedChange = {
                                     amoled = it
                                     try { ThemePreferences.saveProperty("amoled", it.toString()) } catch (_: Exception) { }
+                                }
+                            )
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(tr("Снег зимой"), fontSize = 18.sp, color = TextMain, fontWeight = FontWeight.SemiBold)
+                                Text(tr("Падающие снежинки с декабря по март."), color = TextMuted, fontSize = 13.sp)
+                            }
+                            Switch(
+                                checked = snow,
+                                onCheckedChange = {
+                                    snow = it
+                                    try { ThemePreferences.saveProperty("snow", it.toString()) } catch (_: Exception) { }
                                 }
                             )
                         }
@@ -3283,11 +3408,16 @@ fun App() {
 
                         Button(
                             onClick = {
-                                val found = JavaInfo.findInstalled()
-                                foundJavaReport = if (found.isEmpty()) {
-                                    tr("Установленных Java не найдено.")
-                                } else {
-                                    found.joinToString("\n") { "Java ${JavaInfo.detectMajor(it) ?: "?"} — ${it.absolutePath}" }
+                                // Поиск обходит папки на диске, поэтому идёт в фоне и не подвешивает окно.
+                                scope.launch {
+                                    foundJavaReport = withContext(Dispatchers.IO) {
+                                        val found = JavaInfo.findInstalled()
+                                        if (found.isEmpty()) {
+                                            tr("Установленных Java не найдено.")
+                                        } else {
+                                            found.joinToString("\n") { "Java ${JavaInfo.detectMajor(it) ?: "?"} — ${it.absolutePath}" }
+                                        }
+                                    }
                                 }
                             }
                         ) {
@@ -3517,14 +3647,30 @@ fun App() {
 
 
                 if (animPage == "Экземпляры") {
-                    val shownProfiles = InstanceSort.sort(
+                    // Быстрые фильтры по загрузчику.
+                    var loaderFilter by remember { mutableStateOf("") }
+                    val loaders = profiles.map { it.loader }.distinct()
+                    val activeLoader = if (loaderFilter in loaders) loaderFilter else ""
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        (listOf("") + loaders).forEach { loader ->
+                            FilterChip(
+                                selected = activeLoader == loader,
+                                onClick = { loaderFilter = loader },
+                                label = { Text(if (loader.isEmpty()) tr("Все") else loader) }
+                            )
+                        }
+                    }
+                    val sortedProfiles = InstanceSort.sort(
                         if (instanceQuery.isBlank()) profiles else profiles.filter {
                             it.name.contains(instanceQuery.trim(), ignoreCase = true) ||
                                 it.version.contains(instanceQuery.trim(), ignoreCase = true) ||
                                 it.loader.contains(instanceQuery.trim(), ignoreCase = true)
                         },
                         instanceSort
-                    )
+                    ).filter { activeLoader.isEmpty() || it.loader == activeLoader }
+                    // Последняя запущенная сборка всегда первая и шире остальных.
+                    val recent = sortedProfiles.filter { it.lastPlayed > 0 }.maxByOrNull { it.lastPlayed }
+                    val shownProfiles = listOfNotNull(recent) + sortedProfiles.filter { it.name != recent?.name }
                     if (shownProfiles.isEmpty()) {
                         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -3554,23 +3700,29 @@ fun App() {
                             }
                         }
                     }
+                    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = GridCells.Adaptive(minSize = 132.dp * cardScale),
-                        modifier = if (shownProfiles.isEmpty()) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth(),
+                        modifier = (if (shownProfiles.isEmpty()) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth()).smoothWheel(gridState),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(top = 12.dp, bottom = 8.dp)
                     ) {
-                        gridItems(shownProfiles, key = { it.name }) { profile ->
+                        gridItems(
+                            shownProfiles,
+                            key = { it.name },
+                            span = { GridItemSpan(if (it.name == recent?.name) 2 else 1) }
+                        ) { profile ->
                             val selected = profile.name == selectedName
                             val cardHover = remember { MutableInteractionSource() }
                             val hovered by cardHover.collectIsHoveredAsState()
                             val cardScaleAnim by animateFloatAsState(if (hovered) 1.03f else 1f, tween(130), label = "cardScale")
-                            val cardBg by animateColorAsState(if (selected) AccentSoft else SurfaceA, tween(180), label = "cardBg")
+                            val cardBg by animateColorAsState(if (selected) AccentSoft else SurfaceA.copy(alpha = PANEL_ALPHA), tween(180), label = "cardBg")
                             val cardBorder by animateColorAsState(if (selected) Accent else Color.White.copy(alpha = 0.07f), tween(180), label = "cardBorder")
                             val menuDensity = androidx.compose.ui.platform.LocalDensity.current
                             var cardBoxSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-                            Box(Modifier.onSizeChanged { cardBoxSize = it }) {
+                            Box(Modifier.animateItem().onSizeChanged { cardBoxSize = it }) {
                             Surface(
                                 color = cardBg,
                                 shape = RoundedCornerShape(12.dp),
@@ -3619,7 +3771,7 @@ fun App() {
                                     )
                                     Spacer(Modifier.height(3.dp))
                                     Text(
-                                        "${profile.version} • ${profile.loader}",
+                                        (if (profile.name == recent?.name) tr("Продолжить") + " · " else "") + "${profile.version} • ${profile.loader}",
                                         color = if (selected) Accent else TextMuted,
                                         fontSize = 10.sp,
                                         maxLines = 1,
@@ -3699,7 +3851,7 @@ fun App() {
                                 }
                                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 3.dp))
                                 MenuRow(tr("Скриншоты"), Icons.Default.Image) { screenshotsTarget = profile; contextMenuProfile = null }
-                                MenuRow(tr("Переименовать"), Icons.Default.Edit, enabled = !installing && !(gameRunning && runningInstance == profile.name)) {
+                                MenuRow(tr("Переименовать"), Icons.Default.Edit, enabled = !installing && !packImportBusy && !(gameRunning && runningInstance == profile.name)) {
                                     renameText = profile.name
                                     renameError = null
                                     renameTarget = profile
@@ -3719,7 +3871,7 @@ fun App() {
                                     duplicateInstance(profile); contextMenuProfile = null
                                 }
                                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 3.dp))
-                                MenuRow(tr("Удалить"), Icons.Default.Delete, danger = true) { deleteTarget = profile; contextMenuProfile = null }
+                                MenuRow(tr("Удалить"), Icons.Default.Delete, enabled = !installing && !packImportBusy && !(gameRunning && runningInstance == profile.name), danger = true) { deleteTarget = profile; contextMenuProfile = null }
                             }
                             }
                         }
@@ -3762,7 +3914,7 @@ fun App() {
                     LaunchedEffect(toastText) { if (toastText != null) toastShown = toastText }
                     val toastAlpha by animateFloatAsState(if (toastText != null) 1f else 0f, tween(250), label = "toast")
                     Box(Modifier.fillMaxWidth()) {
-                    Surface(color = SurfaceA, shape = RoundedCornerShape(18.dp)) {
+                    Surface(color = SurfaceA.copy(alpha = PANEL_ALPHA), border = androidx.compose.foundation.BorderStroke(1.dp, TextMain.copy(alpha = 0.10f)), shape = RoundedCornerShape(18.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3892,7 +4044,7 @@ fun App() {
                                         }
                                     }
                                 // Правая часть панели (аккаунт, установка, «Играть») не сжимается вместе с окном: уступает место название экземпляра слева.
-                                Column(Modifier.widthIn(min = 340.dp, max = 440.dp)) {
+                                Column(Modifier.widthIn(min = 340.dp, max = 480.dp)) {
                                 Spacer(Modifier.height(6.dp))
     
                                 if (animPage == "Экземпляры") {
@@ -3983,27 +4135,12 @@ fun App() {
                                         val ringProgress by animateFloatAsState(installProgress, tween(250), label = "installRing")
                                         Box(Modifier.size(48.dp).bouncy(1.08f, 0.9f), contentAlignment = Alignment.Center) {
                                             if (installing) {
-                                                if (installProgress > 0f) {
-                                                    CircularProgressIndicator(
-                                                        progress = { ringProgress },
-                                                        modifier = Modifier.fillMaxSize(),
-                                                        strokeWidth = 3.dp,
-                                                        color = Accent,
-                                                        trackColor = SurfaceB
-                                                    )
-                                                } else {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.fillMaxSize(),
-                                                        strokeWidth = 3.dp,
-                                                        color = Accent,
-                                                        trackColor = SurfaceB
-                                                    )
-                                                }
+                                                WavyRing(if (installProgress > 0f) ringProgress else 0f, Accent, SurfaceB, Modifier.fillMaxSize())
                                             }
                                             Surface(
                                                 color = SurfaceB,
                                                 shape = RoundedCornerShape(50),
-                                                modifier = Modifier.size(52.dp).bouncy(1.08f, 0.9f).clip(RoundedCornerShape(50)).clickable(
+                                                modifier = Modifier.size(if (installing) 36.dp else 52.dp).bouncy(1.08f, 0.9f).clip(RoundedCornerShape(50)).clickable(
                                                     enabled = if (installing) true else (!gameRunning && selectedProfile != null),
                                                     onClick = onInstallClick
                                                 )
@@ -4033,11 +4170,12 @@ fun App() {
                                                     }
                                                 },
                                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                                contentPadding = PaddingValues(horizontal = 12.dp),
                                                 modifier = Modifier.weight(1f).height(48.dp).bouncy(1.03f, 0.95f)
                                             ) {
                                                 Icon(Icons.Default.Close, contentDescription = null)
                                                 Spacer(Modifier.width(8.dp))
-                                                Text(tr("Закрыть Minecraft"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                                Text(tr("Закрыть"), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                                             }
                                         } else {
                                         Button(
@@ -4250,13 +4388,17 @@ fun App() {
                                     modifier = Modifier.dialogPop(dialogAnim),
                                     onDismissRequest = { dialogAnim.close { deleteTarget = null } },
                                     title = { Text(tr("Удалить экземпляр?")) },
-                                    text = { Text(tr("{0} — {1}", deleteTarget?.name ?: "", tr("Экземпляр будет удалён из списка."))) },
+                                    text = { Text(tr("{0} — {1}", deleteTarget?.name ?: "", tr("Экземпляр будет удалён из списка, а его файлы переедут в папку deleted-instances."))) },
                                     confirmButton = {
                                         TextButton(onClick = {
                                             val target = deleteTarget
                                             if (target != null) {
                                                 profiles = profiles.filterNot { it.name == target.name }
                                                 ProfileStore.save(profiles)
+                                                val busy = gameRunning && runningInstance == target.name
+                                                if (busy || !InstanceTrash.moveAway(target.name, profiles)) {
+                                                    packImportStatus = tr("Ошибка: файлы сборки заняты и остались в папке instances.")
+                                                }
                                                 if (selectedName == target.name) selectedName = profiles.firstOrNull()?.name.orEmpty()
                                                 if (modTargetInstance == target.name) modTargetInstance = profiles.firstOrNull()?.name.orEmpty()
                                                 if (logInstance == target.name) logInstance = profiles.firstOrNull()?.name.orEmpty()
@@ -4268,6 +4410,18 @@ fun App() {
                                 )
                             }
     
+                            if (showModpacks) {
+                                ModpackBrowser(onDismiss = { showModpacks = false }) { version ->
+                                    showModpacks = false
+                                    currentPage = "Экземпляры"
+        if (packImportBusy || installing) {
+            packImportStatus = tr("Ошибка: дождись конца текущей операции и выбери сборку снова.")
+            return@ModpackBrowser
+        }
+                                    packImportStatus = tr("Скачиваем сборку…")
+                                    importFrom(temporary = true) { downloadPack(version) }
+                                }
+                            }
                             if (showCreateDialog) {
                                 val dialogAnim = rememberDialogAnim()
                                 AlertDialog(
@@ -4299,7 +4453,7 @@ fun App() {
                                                     readOnly = true,
                                                     label = { Text(tr("Версия Minecraft")) },
                                                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = versionMenuExpanded) },
-                                                    modifier = Modifier.menuAnchor().fillMaxWidth(),
+                                                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
                                                     singleLine = true
                                                 )
                                                 ExposedDropdownMenu(
@@ -4440,6 +4594,16 @@ fun App() {
                                                 Spacer(Modifier.width(6.dp))
                                                 Text(tr("Импорт сборки .mrpack…"))
                                             }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    dialogAnim.close { showCreateDialog = false }
+                                                    showModpacks = true
+                                                },
+                                                enabled = !packImportBusy && !installing,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(tr("Сборки с Modrinth"))
+                                            }
                                         }
                                     },
                                     confirmButton = {
@@ -4510,10 +4674,12 @@ fun App() {
             }
             }
         }
+        // Снег рисуется поверх содержимого, но под кнопками окна.
+        SnowOverlay(snow, if (AppBg.luminance() < 0.5f) Color.White else Accent)
         // Кнопки окна лежат поверх содержимого, поэтому контент начинается прямо от верхнего края.
         // Шапка не масштабируется вместе с интерфейсом: кнопки окна всегда одного размера.
         CompositionLocalProvider(LocalDensity provides baseDensity) {
-            AppTitleBar(TextMain)
+            AppTitleBar(TextMain, Accent)
         }
         }
         }
@@ -4561,13 +4727,21 @@ internal class ComposeLanguageStore(initial: String) : LanguageStore {
         }
 }
 
-/** По умолчанию — системная рамка Windows. Свою шапку (в разработке) можно включить переменной MC_FRAME=custom. */
-val CUSTOM_FRAME: Boolean = System.getenv("MC_FRAME") == "custom"
+/** По умолчанию своя шапка. Системную рамку Windows можно вернуть переменной MC_FRAME=system. */
+val CUSTOM_FRAME: Boolean = System.getenv("MC_FRAME") != "system"
 
 fun main() {
     // Рендер по умолчанию выбирает сама библиотека. Для проверки можно задать MC_RENDER=OPENGL или SOFTWARE_FAST.
     if (System.getProperty("skiko.renderApi") == null) {
         System.getenv("MC_RENDER")?.takeIf { it.isNotBlank() }?.let { System.setProperty("skiko.renderApi", it) }
+    }
+    // Плавное растягивание окна на Windows (Direct3D): картинка перерисовывается синхронно с размером окна,
+    // поэтому нет белых и чёрных полос и дёрганья. Работает начиная с Compose 1.13, нужно задать до показа окна.
+    // Если вдруг что-то пойдёт не так, отключить можно переменной MC_LIVE_RESIZE=off, без пересборки.
+    if (System.getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize") == null &&
+        System.getenv("MC_LIVE_RESIZE")?.lowercase() != "off"
+    ) {
+        System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
     }
     appMain()
 }
@@ -4585,7 +4759,7 @@ fun appMain() = androidx.compose.ui.window.application {
         title = "Material Client",
         state = windowState,
         // Собственная шапка вместо системной (см. TitleBar.kt); углы скругляются областью окна Windows.
-        undecorated = CUSTOM_FRAME
+        undecorated = CUSTOM_FRAME && !JbrTitle.supported
     ) {
         SideEffect {
             try {
@@ -4604,7 +4778,7 @@ fun appMain() = androidx.compose.ui.window.application {
                 window.rootPane.background = dark
             } catch (_: Exception) { }
             // Без системной рамки развёрнутое окно не должно перекрывать панель задач.
-            if (CUSTOM_FRAME) try {
+            if (CUSTOM_FRAME && !JbrTitle.supported) try {
                 window.maximizedBounds = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
             } catch (_: Exception) { }
         }
@@ -4616,38 +4790,21 @@ fun appMain() = androidx.compose.ui.window.application {
         CompositionLocalProvider(LocalAppWindow provides (if (CUSTOM_FRAME) AppWindowControls(this, windowState, ::exitApplication) else null)) {
             val maximized = windowState.placement == androidx.compose.ui.window.WindowPlacement.Maximized
             // Углы скруглены, пока окно не развёрнуто на весь экран.
-            val windowShape = RoundedCornerShape(if (maximized) 0.dp else 14.dp)
-            // Область окна нужно пересчитывать при смене размера и развёртывании.
-            val regionScope = rememberCoroutineScope()
-            DisposableEffect(CUSTOM_FRAME) {
-                if (!CUSTOM_FRAME) return@DisposableEffect onDispose { }
-                var pending: kotlinx.coroutines.Job? = null
-                var cleared = false
-                val listener = object : java.awt.event.ComponentAdapter() {
-                    override fun componentResized(e: java.awt.event.ComponentEvent?) {
-                        // Пока размер меняется, область не трогаем (каждая её смена перерисовывает окно);
-                        // скругление возвращается, когда размер перестал меняться.
-                        if (!cleared) { clearWindowRegion(window); cleared = true }
-                        pending?.cancel()
-                        pending = regionScope.launch {
-                            kotlinx.coroutines.delay(150)
-                            applyRoundedWindowRegion(window, 14f, windowState.placement == androidx.compose.ui.window.WindowPlacement.Maximized)
-                            cleared = false
-                        }
-                    }
-                }
-                window.addComponentListener(listener)
-                onDispose { window.removeComponentListener(listener); pending?.cancel() }
-            }
-            LaunchedEffect(maximized) {
+            val windowShape = RoundedCornerShape(if (maximized || JbrTitle.supported) 0.dp else 8.dp)
+            LaunchedEffect(Unit) {
                 if (!CUSTOM_FRAME) return@LaunchedEffect
+                if (JbrTitle.supported) {
+                    JbrTitle.install(window)
+                    return@LaunchedEffect
+                }
                 kotlinx.coroutines.delay(350)
-                applyRoundedWindowRegion(window, 14f, maximized)
+                applyRoundedCorners(window)
             }
             Box(Modifier.fillMaxSize()) {
+                MemoryTrim()
                 App()
-                if (CUSTOM_FRAME && !maximized) ResizeHandles(window)
-                if (CUSTOM_FRAME) WindowOutline(windowShape)
+                if (CUSTOM_FRAME && !maximized && !JbrTitle.supported) ResizeHandles(window)
+                if (CUSTOM_FRAME && !JbrTitle.supported) WindowOutline(windowShape)
             }
         }
     }

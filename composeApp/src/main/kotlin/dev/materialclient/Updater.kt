@@ -7,7 +7,7 @@ import java.io.File
 
 /** Версия этого лаунчера. Меняй её вместе с `version` и `packageVersion` в composeApp/build.gradle.kts. */
 internal object AppInfo {
-    const val VERSION = "1.1.0"
+    const val VERSION = "1.2.0"
 
     /** Репозиторий релизов по умолчанию («владелец/имя»). Пользователь может задать свой в «О лаунчере». */
     const val DEFAULT_REPO = "voxydev-tech/Material-Client"
@@ -25,7 +25,9 @@ internal data class UpdateInfo(
     val assetName: String?,
     val assetUrl: String?,
     val assetSize: Long,
-    val prerelease: Boolean
+    val prerelease: Boolean,
+    /** Отпечаток файла от GitHub в виде "sha256:…". У старых релизов его может не быть. */
+    val assetDigest: String? = null
 )
 
 /** Заметки последнего релиза для вкладки «Главная». */
@@ -117,6 +119,7 @@ internal object Updater {
             pageUrl = str(release, "html_url").orEmpty(),
             assetName = asset?.let { str(it, "name") },
             assetUrl = asset?.let { str(it, "browser_download_url") },
+            assetDigest = asset?.let { str(it, "digest") },
             assetSize = asset?.get("size")?.takeUnless { it.isJsonNull }?.asLong ?: -1L,
             prerelease = release.get("prerelease")?.asBoolean == true
         )
@@ -219,6 +222,21 @@ internal object Updater {
                 }
             }
             check(part.length() > 0 && (total <= 0 || part.length() == total)) { tr("Установщик скачан не полностью. Попробуй ещё раз.") }
+            // Сверяем содержимое с тем, что выложено на GitHub: подменённый или битый файл не запустится.
+            val expected = info.assetDigest?.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")
+            if (expected != null) {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                part.inputStream().use { input ->
+                    val chunk = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        digest.update(chunk, 0, read)
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                check(actual.equals(expected, ignoreCase = true)) { tr("Установщик повреждён: не совпала контрольная сумма.") }
+            }
             if (target.exists()) target.delete()
             check(part.renameTo(target)) { tr("Не удалось сохранить установщик.") }
             return target

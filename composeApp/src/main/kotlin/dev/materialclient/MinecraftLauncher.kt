@@ -367,7 +367,9 @@ object MinecraftLauncher {
     private fun migrateLegacyGameDir(gameDir: File, baseVersion: String) {
         if (gameDir.exists()) return
         val legacy = File(LauncherPaths.root, "instances/$baseVersion")
-        if (legacy.isDirectory) {
+        // Это может быть папка другой сборки, которую так и назвали: тогда не забираем.
+        val taken = ProfileStore.load().any { LauncherPaths.instanceDirName(it.name).equals(baseVersion, ignoreCase = true) }
+        if (legacy.isDirectory && !taken) {
             try {
                 legacy.renameTo(gameDir)
             } catch (_: Exception) {

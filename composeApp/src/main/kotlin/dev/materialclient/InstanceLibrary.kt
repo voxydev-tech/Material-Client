@@ -150,3 +150,19 @@ internal object InstanceRename {
         return true
     }
 }
+
+/** Папка удалённого экземпляра не стирается, а уезжает в deleted-instances: иначе новая сборка с тем же названием получила бы старые миры и моды. */
+internal object InstanceTrash {
+    fun moveAway(name: String, remaining: List<Instance>): Boolean {
+        val from = LauncherPaths.instanceDir(name)
+        // Эту же папку может использовать другой экземпляр из списка.
+        if (!from.isDirectory || remaining.any { LauncherPaths.instanceDirName(it.name).equals(from.name, ignoreCase = true) }) return true
+        return try {
+            val trash = File(LauncherPaths.root, "deleted-instances").apply { mkdirs() }
+            Files.move(from.toPath(), File(trash, "${from.name}_${System.currentTimeMillis()}").toPath())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+}

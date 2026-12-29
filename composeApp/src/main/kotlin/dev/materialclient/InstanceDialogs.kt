@@ -117,16 +117,16 @@ internal fun InstanceIconBadge(profile: Instance, selected: Boolean, size: Dp = 
     val bitmap by produceState<ImageBitmap?>(initialValue = null, profile.name, profile.icon, stamp) {
         value = if (profile.icon == InstanceIcons.IMAGE && stamp > 0) {
             withContext(Dispatchers.IO) {
-                try { ImageIO.read(imageFile)?.toComposeImageBitmap() } catch (_: Exception) { null }
+                try { ImageCache.get("${imageFile.path}:$stamp", 128) { ImageIO.read(imageFile) } } catch (_: Exception) { null }
             }
         } else null
     }
-    val custom = parseColor(profile.iconColor)
+    val custom = parseColor(profile.iconColor) ?: autoIconColor(profile.name)
     val tint = custom ?: if (selected) DlgAccent else DlgMuted
     val shown = bitmap
     Surface(
         color = if (custom != null) custom.copy(alpha = 0.2f) else if (selected) DlgAccent.copy(alpha = 0.16f) else DlgSurface,
-        shape = RoundedCornerShape(size / 3.4f),
+        shape = shapeFor(profile.name),
         modifier = Modifier.size(size)
     ) {
         if (shown != null) {
@@ -298,7 +298,8 @@ internal fun WorldsDialog(profile: Instance, running: Boolean, onDismiss: () -> 
                             Text("${formatBytes(world.sizeBytes)} • ${formatDate(world.lastModified)}", color = DlgMuted, fontSize = 11.sp)
                         }
                         OutlinedButton(
-                            enabled = !busy,
+                            // Пока игра пишет в мир, копия может получиться битой.
+                            enabled = !busy && !running,
                             onClick = {
                                 run(tr("Сохраняем копию мира «{0}»…", world.folder)) {
                                     WorldBackups.backup(profile.name, world.folder)
@@ -346,7 +347,7 @@ internal fun WorldsDialog(profile: Instance, running: Boolean, onDismiss: () -> 
                         ) { Text(if (confirmDelete == backup.file) tr("Точно?") else tr("Удалить")) }
                     }
                 }
-                if (running) Text(tr("Пока игра запущена, восстанавливать копии нельзя."), color = DlgMuted, fontSize = 12.sp)
+                if (running) Text(tr("Пока игра запущена, нельзя ни сохранять, ни восстанавливать копии."), color = DlgMuted, fontSize = 12.sp)
                 StatusText(status)
             }
         },

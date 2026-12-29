@@ -66,6 +66,8 @@ internal object InstanceScreenshots {
             .orEmpty()
 
     /** Уменьшенная копия для плитки: полный кадр 1920×1080 в десятках плиток занял бы много памяти. */
+    // Synchronized: дюжина полных кадров одновременно не поместилась бы в память.
+    @Synchronized
     fun thumbnail(file: File, width: Int = 420): ImageBitmap? {
         val source = ImageIO.read(file) ?: return null
         val scale = width.toDouble() / source.width

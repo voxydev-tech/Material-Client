@@ -5,7 +5,7 @@ echo ============================================
 echo  Material Client: compile check, then start
 echo ============================================
 echo.
-echo Compiling, please wait (up to 3 minutes the first time)...
+echo Compiling, please wait (the first time up to 10 minutes: new Compose is downloading)...
 call gradlew.bat :composeApp:compileKotlin --console=plain > compile-log.txt 2>&1
 set RESULT=%errorlevel%
 if not "%RESULT%"=="0" goto :fail

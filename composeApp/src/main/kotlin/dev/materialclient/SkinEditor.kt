@@ -303,7 +303,8 @@ internal fun SkinEditorDialog(nick: String, instances: List<Instance>, onSaved: 
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        // Случайный щелчок мимо окна не должен выбрасывать нарисованное.
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
         // Порядок важен: сначала предел 940 dp, потом доля от него. Иначе стандартный предел AlertDialog в 560 dp сжимает панель справа.
         modifier = Modifier.widthIn(max = 940.dp).fillMaxWidth(0.92f).dialogPop(dialogAnim),
         title = { Text(tr("Редактор скина")) },

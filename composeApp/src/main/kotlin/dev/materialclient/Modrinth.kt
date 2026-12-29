@@ -103,7 +103,7 @@ object ModrinthApi {
      * Адрес поиска. Если известны версия игры и загрузчик, Modrinth сам оставляет только подходящие моды
      * (для Quilt показываются и моды Fabric).
      */
-    internal fun searchUrl(query: String, mcVersion: String? = null, loader: String? = null, projectType: String = "mod"): String {
+    internal fun searchUrl(query: String, mcVersion: String? = null, loader: String? = null, projectType: String = "mod", offset: Int = 0): String {
         val facets = mutableListOf(listOf("project_type:$projectType"))
         if (mcVersion != null && safeFacetValue.matches(mcVersion)) facets += listOf("versions:$mcVersion")
         val loaders = ModLoaders.compatible(loader)
@@ -111,14 +111,14 @@ object ModrinthApi {
         val facetsJson = facets.joinToString(",", "[", "]") { group -> group.joinToString(",", "[", "]") { "\"$it\"" } }
         val trimmed = query.trim()
         val queryPart = if (trimmed.isEmpty()) "" else "&query=${enc(trimmed)}"
-        // Пустой запрос открывает самые скачиваемые моды.
-        val sortPart = if (trimmed.isEmpty()) "&index=downloads" else "&index=relevance"
-        return "$apiBase/search?facets=${enc(facetsJson)}$queryPart$sortPart&limit=24"
+        // И без запроса, и при поиске сначала идут самые скачиваемые.
+        val sortPart = "&index=downloads"
+        return "$apiBase/search?facets=${enc(facetsJson)}$queryPart$sortPart&limit=24" + (if (offset > 0) "&offset=$offset" else "")
     }
 
-    suspend fun search(query: String, mcVersion: String? = null, loader: String? = null, projectType: String = "mod"): List<ModrinthMod> =
+    suspend fun search(query: String, mcVersion: String? = null, loader: String? = null, projectType: String = "mod", offset: Int = 0): List<ModrinthMod> =
         withContext(Dispatchers.IO) {
-            val json = JsonParser.parseString(Net.getText(searchUrl(query, mcVersion, loader, projectType))).asJsonObject
+            val json = JsonParser.parseString(Net.getText(searchUrl(query, mcVersion, loader, projectType, offset))).asJsonObject
             json.getAsJsonArray("hits").map { element ->
                 val item = element.asJsonObject
                 ModrinthMod(
@@ -174,16 +174,23 @@ object ModrinthApi {
     }
 
     /** Что лаунчер уже ставил в экземпляр: ID проекта Modrinth → имя файла. Нужно, чтобы не ставить зависимость дважды. */
+    // Замки на каждый проект: два одновременных мода не поставят общую зависимость дважды.
+    private val projectLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val indexLock = Any()
+
     private class Index(private val file: File) {
-        private val data: JsonObject = try {
+        // Каждый раз читаем с диска: параллельная установка могла уже что-то записать.
+        private fun read(): JsonObject = try {
             if (file.isFile) JsonParser.parseString(file.readText()).asJsonObject else JsonObject()
         } catch (_: Exception) {
             JsonObject()
         }
 
-        fun fileOf(projectId: String): String? = data.get(projectId)?.takeUnless { it.isJsonNull }?.asString
+        fun fileOf(projectId: String): String? =
+            synchronized(indexLock) { read().get(projectId)?.takeUnless { it.isJsonNull }?.asString }
 
-        fun put(projectId: String, fileName: String) {
+        fun put(projectId: String, fileName: String) = synchronized(indexLock) {
+            val data = read()
             data.addProperty(projectId, fileName)
             file.parentFile?.mkdirs()
             file.writeText(data.toString())
@@ -223,7 +230,7 @@ object ModrinthApi {
         val target = File(ctx.modsDir, fileName).canonicalFile
         check(target.parentFile == ctx.modsDir.canonicalFile) { tr("Некорректное имя файла мода") }
         ctx.onStatus(tr("Скачиваем {0}…", title))
-        val temp = File(ctx.modsDir, "$fileName.part")
+        val temp = File(ctx.modsDir, "$fileName.${System.nanoTime()}.part")
         val connection = Net.open(str(file, "url") ?: error(tr("У мода нет доступных файлов")), 10_000, 60_000)
         try {
             val code = connection.responseCode
@@ -254,14 +261,16 @@ object ModrinthApi {
         val file = primaryFile(version)
         val fileName = str(file, "filename")
         var installed: String? = null
-        if (isMain || !alreadyInstalled(ctx, projectId, fileName)) {
-            val previous = ctx.index.fileOf(projectId)
-            val title = if (isMain) (str(version, "name") ?: projectId) else projectTitle(projectId)
-            installed = download(ctx, file, title)
-            // Обновление: старый файл, который ставил сам лаунчер, заменяется новым.
-            if (previous != null && previous != installed) File(ctx.modsDir, previous).takeIf { it.isFile }?.delete()
-            ctx.index.put(projectId, installed)
-            if (!isMain) ctx.installedDeps += title
+        synchronized(projectLocks.getOrPut("${ctx.modsDir.path}|$projectId") { Any() }) {
+            if (isMain || !alreadyInstalled(ctx, projectId, fileName)) {
+                val previous = ctx.index.fileOf(projectId)
+                val title = if (isMain) (str(version, "name") ?: projectId) else projectTitle(projectId)
+                installed = download(ctx, file, title)
+                // Обновление: старый файл, который ставил сам лаунчер, заменяется новым.
+                if (previous != null && previous != installed) File(ctx.modsDir, previous).takeIf { it.isFile }?.delete()
+                ctx.index.put(projectId, installed)
+                if (!isMain) ctx.installedDeps += title
+            }
         }
         if (installed != null && depth < MAX_DEPTH) {
             val dependencies = version.getAsJsonArray("dependencies")?.map { it.asJsonObject }.orEmpty()

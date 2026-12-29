@@ -1,5 +1,7 @@
 package dev.materialclient
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,6 +19,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -29,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -98,26 +106,13 @@ internal fun clearWindowRegion(window: java.awt.Window) {
     }
 }
 
-/**
- * Скругляет углы окна областью Windows (без прозрачности, поэтому окно двигается и перерисовывается как обычно).
- * В развёрнутом виде область снимается. Края скругления без сглаживания, зато стабильны при перемещении.
- */
-internal fun applyRoundedWindowRegion(window: java.awt.Window, radiusDp: Float, maximized: Boolean) {
-    val user = user32 ?: return
-    val gdi = gdi32 ?: return
+/** Просит Windows 11 самой скруглить окно: тогда углы не пропадают при растягивании. */
+internal fun applyRoundedCorners(window: java.awt.Window) {
+    if (!System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)) return
     try {
         val hwnd = com.sun.jna.Pointer(com.sun.jna.Native.getComponentID(window))
-        if (maximized) {
-            user.SetWindowRgn(hwnd, null, 1)
-            return
-        }
-        val scale = try { window.graphicsConfiguration.defaultTransform.scaleX } catch (_: Throwable) { 1.0 }
-        val w = Math.round(window.width * scale).toInt()
-        val h = Math.round(window.height * scale).toInt()
-        val d = Math.round(radiusDp * 2 * scale).toInt()
-        val region = gdi.CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d)
-        // После вызова область принадлежит системе, удалять её не нужно.
-        user.SetWindowRgn(hwnd, region, 1)
+        val api = com.sun.jna.Native.load("dwmapi", DwmWindowApi::class.java)
+        api.DwmSetWindowAttribute(hwnd, 33, com.sun.jna.ptr.IntByReference(2), 4) // 2 = скруглять
     } catch (_: Throwable) {
     }
 }
@@ -184,6 +179,12 @@ private fun CoroutineScope.resizeWindow(
     }.join()
 }
 
+/** Разворачивает окно, оставляя панель задач видимой. */
+private fun maximize(ctl: AppWindowControls) {
+    ctl.scope.window.maximizedBounds = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+    ctl.state.placement = WindowPlacement.Maximized
+}
+
 /** Окно приложения для собственной шапки: перетаскивание, свернуть, развернуть, закрыть. */
 internal class AppWindowControls(val scope: FrameWindowScope, val state: WindowState, val close: () -> Unit)
 
@@ -191,24 +192,32 @@ internal val LocalAppWindow = staticCompositionLocalOf<AppWindowControls?> { nul
 
 /** Собственная шапка окна вместо системной: тянется мышью, двойной клик разворачивает окно. */
 @Composable
-internal fun AppTitleBar(textColor: Color) {
+internal fun AppTitleBar(textColor: Color, accent: Color) {
+    // Значки и подложка чуть окрашены в цвет темы, как в плеере.
+    val iconColor = lerp(textColor, accent, 0.15f).copy(alpha = 0.85f)
+    val pillColor = textColor.copy(alpha = 0.11f)
     val ctl = LocalAppWindow.current ?: return
     val maximized = ctl.state.placement == WindowPlacement.Maximized
     val toggleMax = {
-        ctl.state.placement = if (maximized) WindowPlacement.Floating else WindowPlacement.Maximized
+        if (maximized) ctl.state.placement = WindowPlacement.Floating
+        else if (JbrTitle.supported) ctl.state.placement = WindowPlacement.Maximized
+        else maximize(ctl)
     }
     val dragScope = rememberCoroutineScope()
-    Row(Modifier.fillMaxWidth().height(36.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
         // Слева боковая панель со своим логотипом: её не перекрываем, чтобы она оставалась кликабельной.
         Spacer(Modifier.width(68.dp))
         // Перетаскивание окна за пустую часть шапки (своя реализация: не зависит от версии Compose).
-        Box(
+        if (JbrTitle.supported) {
+            // Тащит, разворачивает и прилепляет окно сама Windows.
+            Box(JbrTitle.dragArea(Modifier.weight(1f).fillMaxHeight()))
+        } else Box(
             Modifier.weight(1f).fillMaxHeight()
                 .pointerInput(maximized) { detectTapGestures(onDoubleTap = { toggleMax() }) }
                 .pointerInput(maximized) {
                     awaitPointerEventScope {
                         var job: Job? = null
-                        while (true) {
+                        try { while (true) {
                             val e = awaitPointerEvent()
                             when (e.type) {
                                 PointerEventType.Press -> if (!maximized && e.buttons.isPrimaryPressed) {
@@ -219,23 +228,35 @@ internal fun AppTitleBar(textColor: Color) {
                                 PointerEventType.Move -> if (job != null && !e.buttons.isPrimaryPressed) {
                                     val snap = MouseInfo.getPointerInfo().location.y <= 2
                                     job?.cancel(); job = null
-                                    if (snap) ctl.state.placement = WindowPlacement.Maximized
+                                    if (snap) maximize(ctl)
                                 }
                                 PointerEventType.Release -> {
                                     // Как в Windows: отпустили у верхнего края экрана — на весь экран.
                                     val snap = job != null && MouseInfo.getPointerInfo().location.y <= 2
                                     job?.cancel(); job = null
-                                    if (snap) ctl.state.placement = WindowPlacement.Maximized
+                                    if (snap) maximize(ctl)
                                 }
                                 else -> {}
                             }
+                        } } finally {
+                            // Иначе после двойного клика окно могло бы ездить за мышью.
+                            job?.cancel()
                         }
                     }
                 }
         )
-        WinButton(WinGlyph.MINIMIZE, textColor, Color.White.copy(alpha = 0.10f)) { ctl.state.isMinimized = true }
-        WinButton(if (maximized) WinGlyph.RESTORE else WinGlyph.MAXIMIZE, textColor, Color.White.copy(alpha = 0.10f)) { toggleMax() }
-        WinButton(WinGlyph.CLOSE, textColor, Color(0xFFE5484D)) { ctl.close() }
+        // Тёмная «таблетка» с кнопками, как в плеере. Полупрозрачная, поэтому берёт оттенок темы.
+        Row(
+            Modifier.offset(y = 3.dp).padding(end = 7.dp).height(34.dp)
+                .background(pillColor, CircleShape)
+                .border(1.dp, textColor.copy(alpha = 0.08f), CircleShape)
+                .padding(horizontal = 1.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            WinButton(WinGlyph.MINIMIZE, iconColor, textColor.copy(alpha = 0.14f)) { ctl.state.isMinimized = true }
+            WinButton(if (maximized) WinGlyph.RESTORE else WinGlyph.MAXIMIZE, iconColor, textColor.copy(alpha = 0.14f)) { toggleMax() }
+            WinButton(WinGlyph.CLOSE, iconColor, Color(0xFFFFB4AB)) { ctl.close() }
+        }
     }
 }
 
@@ -247,18 +268,23 @@ private fun WinButton(glyph: WinGlyph, tint: Color, hoverBg: Color, onClick: () 
     val hovered by source.collectIsHoveredAsState()
     Box(
         Modifier.width(46.dp).fillMaxHeight()
-            .background(if (hovered) hoverBg else Color.Transparent)
+            .pointerHoverIcon(PointerIcon.Hand)
             .hoverable(source)
             .clickable(interactionSource = source, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        val c = if (glyph == WinGlyph.CLOSE && hovered) Color.White else tint
-        Canvas(Modifier.size(10.dp)) {
+        // Подсветка при наведении — вытянутый овал, плавно появляется и гаснет, как в плеере.
+        val glow by animateColorAsState(if (hovered) hoverBg else hoverBg.copy(alpha = 0f), tween(180))
+        Box(Modifier.fillMaxSize().padding(2.dp).background(glow, CircleShape))
+        val c by animateColorAsState(
+            if (glyph == WinGlyph.CLOSE && hovered) Color(0xFF690005) else tint, tween(180)
+        )
+        Canvas(Modifier.size(9.dp)) {
             val s = Stroke(width = 1.2.dp.toPx())
             val w = size.width
             when (glyph) {
                 WinGlyph.MINIMIZE -> drawLine(c, Offset(0f, w / 2), Offset(w, w / 2), s.width)
-                WinGlyph.MAXIMIZE -> drawRect(c, Offset(0.5f, 0.5f), Size(w - 1f, w - 1f), style = s)
+                WinGlyph.MAXIMIZE -> drawRoundRect(c, Offset(0.5f, 0.5f), Size(w - 1f, w - 1f), CornerRadius(2.dp.toPx()), style = s)
                 WinGlyph.RESTORE -> {
                     drawRect(c, Offset(0.5f, 2.5f), Size(w - 3f, w - 3f), style = s)
                     drawLine(c, Offset(2.5f, 2.5f), Offset(2.5f, 0.5f), s.width)
@@ -322,4 +348,21 @@ internal fun BoxScope.ResizeHandles(window: java.awt.Window) {
 @Composable
 internal fun WindowOutline(shape: androidx.compose.ui.graphics.Shape) {
     Box(Modifier.fillMaxSize().border(1.dp, Color.White.copy(alpha = 0.10f), shape))
+}
+
+/** Красит системную шапку Windows 11 в цвета темы. На Windows 10 ничего не происходит. */
+internal fun applyCaptionColor(background: Color, text: Color) {
+    if (!System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)) return
+    // Windows ждёт цвет в порядке синий-зелёный-красный.
+    fun colorRef(c: Color) = com.sun.jna.ptr.IntByReference(
+        (Math.round(c.blue * 255) shl 16) or (Math.round(c.green * 255) shl 8) or Math.round(c.red * 255)
+    )
+    try {
+        val window = java.awt.Frame.getFrames().firstOrNull { it.title == "Material Client" && it.isShowing } ?: return
+        val hwnd = com.sun.jna.Pointer(com.sun.jna.Native.getComponentID(window))
+        val api = com.sun.jna.Native.load("dwmapi", DwmWindowApi::class.java)
+        api.DwmSetWindowAttribute(hwnd, 35, colorRef(background), 4) // фон шапки
+        api.DwmSetWindowAttribute(hwnd, 36, colorRef(text), 4) // текст шапки
+    } catch (_: Throwable) {
+    }
 }
